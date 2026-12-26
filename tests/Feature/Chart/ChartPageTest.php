@@ -1,0 +1,648 @@
+<?php
+
+namespace Tests\Feature\Chart;
+
+use App\Livewire\Common\Chart\ChartPage;
+use App\Models\User;
+use Database\Seeders\MarketDataSeeder;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\TestCase;
+
+class ChartPageTest extends TestCase
+{
+    use RefreshDatabase;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $this->seed(MarketDataSeeder::class);
+    }
+
+    public function test_guests_are_redirected_to_login_from_chart_pages(): void
+    {
+        $this->get('/trader/chart')->assertRedirect(route('auth.login'));
+        $this->get('/admin/chart')->assertRedirect(route('auth.login'));
+    }
+
+    public function test_theme_toggle_icons_are_css_driven_and_never_blank_after_refresh(): void
+    {
+        $trader = User::factory()->create(['role' => 'trader']);
+        $response = $this->actingAs($trader)->get('/trader/chart');
+
+        $response->assertOk()
+            ->assertSee('theme-toggle__icon--light', false)
+            ->assertSee('theme-toggle__icon--dark', false)
+            ->assertSee('theme-toggle__icon--system', false)
+            ->assertDontSee('x-show="$store.theme.mode', false);
+
+        $css = file_get_contents(resource_path('css/app.css'));
+
+        $this->assertStringContainsString('.theme-toggle__icon {', $css);
+        $this->assertStringContainsString('html[data-theme="light"] .theme-toggle__icon--light', $css);
+        $this->assertStringContainsString('html[data-theme="dark"] .theme-toggle__icon--dark', $css);
+        $this->assertStringContainsString('html:not([data-theme="light"]):not([data-theme="dark"]) .theme-toggle__icon--system', $css);
+    }
+
+    public function test_minimized_drawing_dock_state_is_applied_before_first_paint(): void
+    {
+        $trader = User::factory()->create(['role' => 'trader']);
+        $response = $this->actingAs($trader)->get('/trader/chart');
+
+        $response->assertOk()
+            ->assertSee('restoreDrawDockState', false)
+            ->assertSee('mijan:chart:draw-dock', false)
+            ->assertSee('data-draw-dock-collapsed', false);
+
+        $css = file_get_contents(resource_path('css/chart.css'));
+        $this->assertStringContainsString('html[data-draw-dock-collapsed] .chart-draw-dock', $css);
+        $this->assertStringContainsString("bottom: 2.25rem;\n    --tw-translate-x: 0px;\n    --tw-translate-y: 0px;", str_replace("\r\n", "\n", $css));
+        $this->assertStringContainsString('html[data-draw-dock-collapsed] .chart-dock-scroll', $css);
+        $this->assertStringContainsString('html[data-draw-dock-collapsed] [data-chart-dock-collapse-icon]', $css);
+        $this->assertStringContainsString('html[data-draw-dock-collapsed] [data-chart-dock-expand-icon]', $css);
+
+        $js = file_get_contents(resource_path('js/chart/workspace.js'));
+        $this->assertStringContainsString("toggleAttribute('data-draw-dock-collapsed', !open)", $js);
+    }
+
+    public function test_replay_availability_status_and_non_time_switch_are_wired(): void
+    {
+        $workspace = file_get_contents(resource_path('js/chart/workspace.js'));
+        $api = file_get_contents(resource_path('js/chart/api.js'));
+
+        $this->assertStringContainsString('fetchReplayAvailability', $api);
+        $this->assertStringContainsString('replayAvailabilityUrl', $workspace);
+        $this->assertStringContainsString('replayMissingDataMessage(availability)', $workspace);
+        $this->assertStringContainsString('data-chart-replay-use-nearest', $workspace);
+        $this->assertStringContainsString("this.timeframe = '1m';", $workspace);
+    }
+
+    public function test_custom_ticks_and_range_size_builders_are_wired(): void
+    {
+        $picker = file_get_contents(resource_path('js/chart/timeframe-picker.js'));
+        $workspace = file_get_contents(resource_path('js/chart/workspace.js'));
+
+        $this->assertStringContainsString('TICKS_STORAGE_KEY', $picker);
+        $this->assertStringContainsString('RANGE_STORAGE_KEY', $picker);
+        $this->assertStringContainsString('applyCustomTicks()', $picker);
+        $this->assertStringContainsString('applyCustomRange()', $picker);
+        $this->assertStringContainsString('rangeLimits()', $picker);
+        $this->assertStringContainsString('renderSavedTicks()', $picker);
+        $this->assertStringContainsString('renderSavedRange()', $picker);
+        $this->assertStringContainsString('instrument: this.instrument', $workspace);
+    }
+
+    public function test_drawing_labels_stay_anchored_to_their_drawing_instead_of_pane_edges(): void
+    {
+        $painter = file_get_contents(resource_path('js/chart/drawings/painter.js'));
+
+        $this->assertStringNotContainsString('paneWidth - width - 2', $painter);
+        $this->assertStringNotContainsString('paneWidth - w - 2', $painter);
+        $this->assertStringNotContainsString('env.paneWidth - width - 2', $painter);
+        $this->assertStringNotContainsString('paneHeight - h - 2', $painter);
+        $this->assertStringNotContainsString('paneHeight - chipHeight - 2', $painter);
+        $this->assertStringContainsString('chipTop = top - chipHeight - 6;', $painter);
+        $this->assertStringContainsString('const left = boxLeft + 6;', $painter);
+        $this->assertStringContainsString('const left = point.x + 12;', $painter);
+        $this->assertStringContainsString('const left = x - width / 2;', $painter);
+    }
+
+    public function test_price_range_tool_settings_are_wired(): void
+    {
+        $workspace = file_get_contents(resource_path('js/chart/workspace.js'));
+        $tools = file_get_contents(resource_path('js/chart/drawings/tools.js'));
+        $painter = file_get_contents(resource_path('js/chart/drawings/painter.js'));
+        $blade = file_get_contents(resource_path('views/livewire/common/chart/chart-page.blade.php'));
+
+        $this->assertStringContainsString('price_range: { color: true, width: true, fill: true, range: true }', $tools);
+        $this->assertStringContainsString("if (tool === 'price_range')", $tools);
+        $this->assertStringContainsString('syncRangeSection(drawing)', $workspace);
+        $this->assertStringContainsString('data-chart-prop-range-auto-color', $workspace);
+        $this->assertStringContainsString('data-chart-prop-range-label-position', $workspace);
+        $this->assertStringContainsString('data-chart-prop-range-show-duration', $workspace);
+        $this->assertStringContainsString("if (this.engine?.selected?.tool === 'price_range')", $workspace);
+        $this->assertStringContainsString('settings.autoColor !== false', $painter);
+        $this->assertStringContainsString('settings.showDiagonal !== false', $painter);
+        $this->assertStringContainsString('measureChipLayout(ctx, content)', $painter);
+        $this->assertStringContainsString('data-chart-prop-section="range"', $blade);
+        $this->assertStringContainsString('data-chart-prop-range-auto-color', $blade);
+        $this->assertStringContainsString('data-chart-prop-range-show-percent', $blade);
+    }
+
+    public function test_position_tool_qty_leverage_and_rr_shortcuts_are_wired(): void
+    {
+        $workspace = file_get_contents(resource_path('js/chart/workspace.js'));
+        $position = file_get_contents(resource_path('js/chart/drawings/position.js'));
+        $painter = file_get_contents(resource_path('js/chart/drawings/painter.js'));
+        $engine = file_get_contents(resource_path('js/chart/drawings/engine.js'));
+        $blade = file_get_contents(resource_path('views/livewire/common/chart/chart-page.blade.php'));
+        $css = file_get_contents(resource_path('css/chart.css'));
+
+        $this->assertStringContainsString('data-chart-prop-qty', $blade);
+        $this->assertStringContainsString('data-chart-prop-price-per-qty', $blade);
+        $this->assertStringContainsString('data-chart-prop-leverage', $blade);
+        $this->assertStringContainsString('data-chart-prop-position-value', $blade);
+        $this->assertStringContainsString('data-chart-prop-margin-value', $blade);
+        $this->assertStringContainsString('data-chart-prop-rr-list', $blade);
+        $this->assertStringContainsString('data-chart-prop-rr-input', $blade);
+        $this->assertStringContainsString('data-chart-prop-rr-add', $blade);
+        $this->assertStringContainsString('data-chart-prop-rr-error', $blade);
+        $this->assertStringContainsString('data-chart-prop-rr-list', $workspace);
+        $this->assertStringContainsString('POSITION_RR_STORAGE_KEY', $workspace);
+        $this->assertStringContainsString('DEFAULT_POSITION_RR_SHORTCUTS = [1, 2, 3, 4]', $workspace);
+        $this->assertStringContainsString('loadPositionRrShortcuts()', $workspace);
+        $this->assertStringContainsString('renderPositionRrShortcuts(', $workspace);
+        $this->assertStringContainsString('addRrShortcutFromInput()', $workspace);
+        $this->assertStringContainsString('removeRrShortcut(', $workspace);
+        $this->assertStringContainsString('commitPositionQty(input)', $workspace);
+        $this->assertStringContainsString('commitPositionEntryPrice(input)', $workspace);
+        $this->assertStringContainsString('commitPositionLeverage(input)', $workspace);
+        $this->assertStringContainsString('applyPositionRR(ratio)', $workspace);
+        $this->assertStringContainsString('positionValue', $position);
+        $this->assertStringContainsString('margin', $position);
+        $this->assertStringContainsString('rewardRoiPct', $position);
+        $this->assertStringContainsString('formatLeverage', $position);
+        $this->assertStringContainsString('formatLeverage', $painter);
+        $this->assertStringContainsString('m.rewardRoiPct', $painter);
+        $this->assertStringContainsString('patch.leverage = DEFAULT_POSITION_LEVERAGE', $engine);
+        $this->assertStringContainsString('.chart-prop-rr-wrap', $css);
+        $this->assertStringContainsString('.chart-prop-rr-remove', $css);
+    }
+
+    public function test_long_short_position_tool_defaults_are_qty_001_leverage_500_sl_2_price_tp_4_price(): void
+    {
+        $position = file_get_contents(resource_path('js/chart/drawings/position.js'));
+        $tools = file_get_contents(resource_path('js/chart/drawings/tools.js'));
+        $engine = file_get_contents(resource_path('js/chart/drawings/engine.js'));
+        $workspace = file_get_contents(resource_path('js/chart/workspace.js'));
+
+        $this->assertStringContainsString('DEFAULT_POSITION_QTY = 0.01', $position);
+        $this->assertStringContainsString('DEFAULT_POSITION_LEVERAGE = 500', $position);
+        $this->assertStringContainsString('DEFAULT_POSITION_STOP_POINTS = 2', $position);
+        $this->assertStringContainsString('DEFAULT_POSITION_TARGET_POINTS = 4', $position);
+        $this->assertStringContainsString("if (mode === 'points') {\n        return v;\n    }", $position);
+        $this->assertStringContainsString("if (mode === 'points') {\n        return distance;\n    }", $position);
+        $this->assertStringContainsString('qty: DEFAULT_POSITION_QTY, leverage: DEFAULT_POSITION_LEVERAGE, slMode: \'points\', tpMode: \'points\'', $tools);
+        $this->assertStringContainsString('const risk = DEFAULT_POSITION_STOP_POINTS;', $engine);
+        $this->assertStringContainsString('const reward = DEFAULT_POSITION_TARGET_POINTS;', $engine);
+        $this->assertStringContainsString('entry.price - dir * risk', $engine);
+        $this->assertStringContainsString('entry.price + dir * reward', $engine);
+        $this->assertStringContainsString('patch.qty = DEFAULT_POSITION_QTY;', $engine);
+        $this->assertStringContainsString('patch.leverage = DEFAULT_POSITION_LEVERAGE;', $engine);
+        $this->assertStringContainsString('patch.slMode = \'points\';', $engine);
+        $this->assertStringContainsString('patch.tpMode = \'points\';', $engine);
+        $this->assertStringContainsString('valueFromDistance(m.risk, m.slMode, m.entryPrice, m.qty)', $workspace);
+        $this->assertStringContainsString('distanceFromValue(input.value, mode, m.entryPrice, m.qty)', $workspace);
+    }
+
+    public function test_drawing_pointer_handling_ignores_price_and_time_axes(): void
+    {
+        $engine = file_get_contents(resource_path('js/chart/drawings/engine.js'));
+
+        $this->assertStringContainsString('if (this.paneSize.width > 0 && this.paneSize.height > 0 && !this.isPanePoint(point))', $engine);
+        $this->assertStringContainsString('never let drawings intercept their drag gestures', $engine);
+        $this->assertStringContainsString('Thin price/time/trend lines stay draggable when they pass over or sit beside a filled shape.', $engine);
+        $this->assertStringContainsString("tool === 'horizontal_line' || tool === 'vertical_line' || tool === 'trend_line'", $engine);
+    }
+
+    public function test_chart_fullscreen_respects_device_safe_areas(): void
+    {
+        $css = str_replace("\r\n", "\n", file_get_contents(resource_path('css/chart.css')));
+
+        $this->assertStringContainsString(".chart-workspace:fullscreen {\n    width: 100vw;\n    height: 100vh;\n    height: 100dvh;", $css);
+        $this->assertStringContainsString('.chart-workspace.is-expanded {', $css);
+        $this->assertStringContainsString('padding-top: max(var(--safe-area-top, env(safe-area-inset-top, 0px)), var(--chart-cutout-top));', $css);
+        $this->assertStringContainsString('padding-right: max(var(--safe-area-right, env(safe-area-inset-right, 0px)), var(--chart-cutout-right));', $css);
+        $this->assertStringContainsString('padding-bottom: max(var(--safe-area-bottom, env(safe-area-inset-bottom, 0px)), var(--chart-cutout-bottom));', $css);
+        $this->assertStringContainsString('padding-left: max(var(--safe-area-left, env(safe-area-inset-left, 0px)), var(--chart-cutout-left));', $css);
+        $this->assertStringContainsString('@media (hover: none) and (pointer: coarse) {', $css);
+        $this->assertStringContainsString('--chart-cutout-top: 32px;', $css);
+        $this->assertStringContainsString('@media (hover: none) and (pointer: coarse) and (orientation: landscape) {', $css);
+        $this->assertStringContainsString('--chart-cutout-left: 32px;', $css);
+        $this->assertStringContainsString('--chart-cutout-right: 32px;', $css);
+    }
+
+    public function test_drawing_tool_switches_back_to_cursor_after_single_use(): void
+    {
+        $engine = str_replace("\r\n", "\n", file_get_contents(resource_path('js/chart/drawings/engine.js')));
+
+        $this->assertStringContainsString("this.tool = CURSOR_TOOL;\n        this.host.setChartInteraction?.(true);\n\n        this.createDrawing(draft.tool, draft.points, draft.settings);", $engine);
+        $this->assertStringContainsString("this.tool = CURSOR_TOOL;\n                this.host.setChartInteraction?.(true);\n                this.createDrawing(tool, points, defaultSettings(tool));", $engine);
+        $this->assertStringContainsString("this.createDrawing('text', [editor.anchor], { text, color: defaultSettings('text').color });\n        this.tool = CURSOR_TOOL;", $engine);
+    }
+
+    public function test_millisecond_replay_support_is_wired_for_ticks_and_range(): void
+    {
+        $workspace = file_get_contents(resource_path('js/chart/workspace.js'));
+        $api = file_get_contents(resource_path('js/chart/api.js'));
+        $blade = file_get_contents(resource_path('views/livewire/common/chart/chart-page.blade.php'));
+
+        $this->assertStringContainsString('asOfMs', $api);
+        $this->assertStringContainsString('candleType', $api);
+        $this->assertStringContainsString('stepMicroReplay()', $workspace);
+        $this->assertStringContainsString('isMicroReplayMode()', $workspace);
+        $this->assertStringContainsString('formatReplayUtcMs(', $workspace);
+        $this->assertStringContainsString('replayMsInput', $workspace);
+        $this->assertStringContainsString('data-chart-replay-ms', $blade);
+        $this->assertStringContainsString('data-chart-replay-badge-label', $blade);
+        $this->assertStringNotContainsString('candles par replay nahi chalta', $workspace);
+    }
+
+    public function test_quote_pill_countdown_supports_time_tick_and_range_candles(): void
+    {
+        $quoteLayer = file_get_contents(resource_path('js/chart/quote-layer.js'));
+        $workspace = file_get_contents(resource_path('js/chart/workspace.js'));
+
+        $this->assertStringContainsString('countdownLabel(countdown)', $quoteLayer);
+        $this->assertStringContainsString("mode === 'ticks'", $quoteLayer);
+        $this->assertStringContainsString("mode === 'range'", $quoteLayer);
+        $this->assertStringContainsString("mode: 'ticks', remaining, total", $workspace);
+        $this->assertStringContainsString("mode: 'range', remaining, total, digits", $workspace);
+        $this->assertStringNotContainsString('!this.liveEnabled || this.replayState?.active || this.isMicroCandleType()', $workspace);
+    }
+
+    public function test_replay_snapshot_enables_lazy_older_history_loading(): void
+    {
+        $js = file_get_contents(resource_path('js/chart/workspace.js'));
+
+        $snapshotStart = strpos($js, 'async loadReplaySnapshot(');
+        $snapshotEnd = strpos($js, 'playReplay()', $snapshotStart);
+        $this->assertNotFalse($snapshotStart);
+        $this->assertNotFalse($snapshotEnd);
+
+        $snapshot = substr($js, $snapshotStart, $snapshotEnd - $snapshotStart);
+        $this->assertStringContainsString('this.viewportReady = true;', $snapshot);
+        $this->assertStringContainsString('this.maybePrefetchHistory();', $snapshot);
+
+        $olderStart = strpos($js, 'async loadOlder()');
+        $olderEnd = strpos($js, 'async loadNewer()', $olderStart);
+        $this->assertNotFalse($olderStart);
+        $this->assertNotFalse($olderEnd);
+
+        $older = substr($js, $olderStart, $olderEnd - $olderStart);
+        $this->assertStringContainsString('fetchReplay(this.replayUrl', $older);
+        $this->assertStringContainsString('asOf: this.replayState.cursor', $older);
+        $this->assertStringContainsString('before: oldest', $older);
+    }
+
+    public function test_replay_widget_is_compact_fit_content_and_clears_bottom_overlays(): void
+    {
+        $css = str_replace("\r\n", "\n", file_get_contents(resource_path('css/chart.css')));
+        $this->assertStringContainsString('bottom: calc(90px + env(safe-area-inset-bottom, 0px));', $css);
+        $this->assertStringContainsString("height: fit-content;\n    min-height: 0;\n    max-height: none;", $css);
+        $this->assertStringContainsString('width: min(280px, calc(100% - 20px));', $css);
+        $this->assertStringContainsString('min-width: min(210px, calc(100% - 8px));', $css);
+        $this->assertStringContainsString("justify-content: center;\n    gap: 0.45em;", $css);
+        $this->assertStringContainsString("width: fit-content;\n    min-width: 0;", $css);
+
+        $js = file_get_contents(resource_path('js/chart/workspace.js'));
+        $this->assertStringContainsString('const REPLAY_WIDGET_BASE_WIDTH = 280;', $js);
+        $this->assertStringContainsString('const REPLAY_WIDGET_MIN_WIDTH = 210;', $js);
+        $this->assertStringContainsString('`${this.formatReplayDuration(remaining)} left`', $js);
+        $this->assertStringContainsString('this.replayCountdownEl.textContent = \'End\';', $js);
+        $this->assertStringContainsString('Math.round(defaultWidth * 0.75)', $js);
+        $this->assertStringContainsString('clamp(width / REPLAY_WIDGET_BASE_WIDTH, 0.5, 1.5)', $js);
+    }
+
+    public function test_trader_can_open_the_chart_page_with_embedded_config(): void
+    {
+        $trader = User::factory()->create(['role' => 'trader']);
+
+        $this->actingAs($trader)
+            ->get('/trader/chart')
+            ->assertOk()
+            ->assertSeeLivewire(ChartPage::class)
+            ->assertSee('data-chart-workspace', false)
+            ->assertSee('data-chart-loading', false)
+            ->assertSee('Loading chart', false)
+            ->assertSee('data-reload-btn', false)
+            ->assertSee('aria-label="Refresh — hold 3 seconds for hard reset"', false)
+            ->assertSee('data-chart-quick-edit', false)
+            ->assertSee('data-chart-quick-edit-properties', false)
+            ->assertSee('data-chart-quick-edit-lock', false)
+            ->assertSee('aria-label="Lock drawing position"', false)
+            ->assertSee('data-chart-quick-edit-duplicate', false)
+            ->assertSee('data-chart-quick-edit-delete', false)
+            ->assertSee('aria-label="Edit drawing settings"', false)
+            ->assertSee('aria-label="Duplicate drawing"', false)
+            ->assertSee('aria-label="Delete drawing"', false)
+            ->assertDontSee('data-chart-measure-hud', false)
+            ->assertSee('data-chart-tool="pin_point"', false)
+            ->assertSee('data-chart-prop-pin-price', false)
+            ->assertSee('data-chart-prop-pin-date', false)
+            ->assertSee('data-chart-prop-pin-time', false)
+            ->assertSee('data-chart-prop-pin-position="top"', false)
+            ->assertSee('data-chart-prop-pin-position="right"', false)
+            ->assertSee('data-chart-prop-pin-position="bottom"', false)
+            ->assertSee('data-chart-prop-pin-position="left"', false)
+            ->assertSee('data-chart-prop-pin-color-custom', false)
+            ->assertSee('data-chart-prop-pin-hline', false)
+            ->assertSee('data-chart-prop-pin-vline', false)
+            ->assertSee('data-chart-prop-pin-hcolor', false)
+            ->assertSee('data-chart-prop-pin-vcolor', false)
+            ->assertSee('data-chart-prop-extend-left', false)
+            ->assertSee('data-chart-prop-extend-right', false)
+            ->assertSee('data-chart-prop-show-price-labels', false)
+            ->assertSee('data-chart-prop-line-text', false)
+            ->assertSee('data-chart-prop-text-align="left"', false)
+            ->assertSee('data-chart-prop-text-align="center"', false)
+            ->assertSee('data-chart-prop-text-align="right"', false)
+            ->assertSee('data-chart-canvas-settings', false)
+            ->assertSee('data-chart-canvas-settings-toggle', false)
+            ->assertSee('data-chart-range-tool-toggle', false)
+            ->assertSee('aria-label="Range measure mode"', false)
+            ->assertSee('data-chart-range-hint', false)
+            ->assertSee('data-chart-levels-toggle', false)
+            ->assertSee('aria-label="Levels indicator"', false)
+            ->assertSee('data-chart-levels-panel', false)
+            ->assertSee('data-chart-levels-enabled', false)
+            ->assertSee('data-chart-levels-summary', false)
+            ->assertSee('data-chart-levels-reset', false)
+            ->assertSee('data-chart-levels-mark="STH"', false)
+            ->assertSee('data-chart-levels-line="LTH"', false)
+            ->assertSee('data-chart-levels-count="ITL"', false)
+            ->assertSee('data-chart-levels-color="STH"', false)
+            ->assertSee('data-chart-levels-label="STH" value="STH"', false)
+            ->assertSee('data-chart-levels-label="STL" value="STL"', false)
+            ->assertSee('data-chart-levels-label="ITH"', false)
+            ->assertSee('data-chart-levels-grey-used', false)
+            ->assertSee('data-chart-levels-show-used', false)
+            ->assertSee('data-chart-levels-used-color', false)
+            ->assertSee('data-chart-levels-used-label', false)
+            ->assertSee('data-chart-levels-opacity', false)
+            ->assertSee('data-chart-levels-opacity-value', false)
+            ->assertSee('data-chart-fvg-toggle', false)
+            ->assertSee('aria-label="FVG indicator"', false)
+            ->assertDontSee('chart-levels-toggle is-active', false)
+            ->assertDontSee('chart-fvg-toggle is-active', false)
+            ->assertDontSee('chart-blocks-toggle is-active', false)
+            ->assertSee('data-chart-blocks-toggle', false)
+            ->assertSee('aria-label="Blocks indicator"', false)
+            ->assertSee('data-chart-blocks-panel', false)
+            ->assertSee('data-chart-blocks-enabled', false)
+            ->assertSee('data-chart-blocks-summary', false)
+            ->assertSee('data-chart-blocks-reset', false)
+            ->assertSee('data-chart-blocks-type="OB_BULL"', false)
+            ->assertSee('data-chart-blocks-type="BREAKER_BEAR"', false)
+            ->assertSee('data-chart-blocks-type="REJECT_BULL"', false)
+            ->assertSee('data-chart-blocks-count="OB_BEAR"', false)
+            ->assertSee('data-chart-blocks-color="OB_BULL"', false)
+            ->assertSee('data-chart-blocks-label="BREAKER_BULL"', false)
+            ->assertSee('data-chart-blocks-midline', false)
+            ->assertSee('data-chart-blocks-unmitigated', false)
+            ->assertSee('data-chart-blocks-grey-used', false)
+            ->assertSee('data-chart-blocks-show-used', false)
+            ->assertSee('data-chart-blocks-used-color', false)
+            ->assertSee('data-chart-blocks-used-label', false)
+            ->assertSee('data-chart-blocks-fill-opacity', false)
+            ->assertSee('data-chart-blocks-fill-opacity-value', false)
+            ->assertSee('data-chart-fvg-panel', false)
+            ->assertSee('data-chart-fvg-enabled', false)
+            ->assertSee('data-chart-fvg-summary', false)
+            ->assertSee('data-chart-fvg-reset', false)
+            ->assertSee('data-chart-fvg-midline', false)
+            ->assertSee('data-chart-fvg-unmitigated', false)
+            ->assertSee('data-chart-fvg-type="FVG_BULL"', false)
+            ->assertSee('data-chart-fvg-type="IFVG_BEAR"', false)
+            ->assertSee('data-chart-fvg-type="VOL_IMB"', false)
+            ->assertSee('data-chart-fvg-count="FVG_BEAR"', false)
+            ->assertSee('data-chart-fvg-color="FVG_BULL"', false)
+            ->assertSee('data-chart-fvg-label="FVG_BULL"', false)
+            ->assertSee('data-chart-fvg-grey-used', false)
+            ->assertSee('data-chart-fvg-show-used', false)
+            ->assertSee('data-chart-fvg-used-color', false)
+            ->assertSee('data-chart-fvg-used-label', false)
+            ->assertSee('data-chart-fvg-fill-opacity', false)
+            ->assertSee('data-chart-fvg-fill-opacity-value', false)
+            ->assertSee('aria-label="Open canvas settings"', false)
+            ->assertSee('data-chart-canvas-setting="showTimer"', false)
+            ->assertSee('data-chart-canvas-setting="showSpread"', false)
+            ->assertSee('data-chart-canvas-setting="showAsk"', false)
+            ->assertSee('data-chart-canvas-setting="showBid"', false)
+            ->assertSee('data-chart-canvas-preset="classic"', false)
+            ->assertSee('data-chart-canvas-preset="mint"', false)
+            ->assertSee('data-chart-canvas-preset="ocean"', false)
+            ->assertSee('data-chart-canvas-preset="violet"', false)
+            ->assertSee('data-chart-canvas-color="up"', false)
+            ->assertSee('data-chart-canvas-color="down"', false)
+            ->assertSee('data-chart-canvas-reset', false)
+            ->assertSee('data-chart-favorites-toggle', false)
+            ->assertSee('data-chart-favorites-box', false)
+            ->assertSee('data-chart-favorites-drag', false)
+            ->assertSee('data-chart-favorites-close', false)
+            ->assertSee('data-chart-config', false)
+            ->assertSee('data-chart-instrument', false)
+            ->assertSee('data-chart-instrument-trigger', false)
+            ->assertSee('data-chart-instrument-label', false)
+            ->assertSee('data-chart-instrument-popup', false)
+            ->assertSee('chart-instrument-picker', false)
+            ->assertSee('data-chart-instrument-close', false)
+            ->assertSee('data-chart-instrument-current', false)
+            ->assertSee('data-chart-instrument-meta-row', false)
+            ->assertSee('data-chart-instrument-sources-row', false)
+            ->assertSee('data-chart-instrument-types-row', false)
+            ->assertSee('data-chart-instrument-loading', false)
+            ->assertSee('chart-instrument-loading__spinner', false)
+            ->assertSee('Loading markets…', false)
+            ->assertDontSee('data-chart-instrument-panel', false)
+            ->assertDontSee('data-chart-instrument-kind', false)
+            ->assertSee('data-chart-timeframe-picker', false)
+            ->assertSee('data-chart-timeframe-trigger', false)
+            ->assertSee('data-chart-timeframe-popup', false)
+            ->assertSee('chart-timeframe-picker', false)
+            ->assertSee('data-chart-tf-close', false)
+            ->assertSee('data-chart-replay-availability', false)
+            ->assertSee('data-chart-replay-use-nearest', false)
+            ->assertSee('data-chart-replay-type-note', false)
+            ->assertSee('data-chart-replay-ms', false)
+            ->assertSee('data-chart-replay-ms-wrap', false)
+            ->assertSee('data-chart-replay-badge-label', false)
+            ->assertSee('data-chart-timeframe-label>1 Minute</span>', false)
+            ->assertSee('data-chart-tf-current class="text-emerald-700 dark:text-emerald-400">1 Minute</span>', false)
+            ->assertSee('data-chart-tf-preset="1s"', false)
+            ->assertSee('data-chart-tf-preset="2s"', false)
+            ->assertSee('data-chart-tf-preset="3s"', false)
+            ->assertSee('data-chart-tf-preset="4s"', false)
+            ->assertSee('data-chart-tf-preset="5s"', false)
+            ->assertSee('data-chart-tf-preset="10s"', false)
+            ->assertSee('data-chart-tf-preset="12s"', false)
+            ->assertSee('data-chart-tf-preset="15s"', false)
+            ->assertSee('data-chart-tf-preset="20s"', false)
+            ->assertSee('data-chart-tf-preset="30s"', false)
+            ->assertSee('data-chart-tf-preset="45s"', false)
+            ->assertSee('data-chart-tf-preset="1m" aria-pressed="true"', false)
+            ->assertSee('data-chart-tf-preset="2m"', false)
+            ->assertSee('data-chart-tf-preset="3m"', false)
+            ->assertSee('data-chart-tf-preset="4m"', false)
+            ->assertSee('data-chart-tf-preset="5m"', false)
+            ->assertSee('data-chart-tf-preset="10m"', false)
+            ->assertSee('data-chart-tf-preset="12m"', false)
+            ->assertSee('data-chart-tf-preset="15m"', false)
+            ->assertSee('data-chart-tf-preset="20m"', false)
+            ->assertSee('data-chart-tf-preset="30m"', false)
+            ->assertSee('data-chart-tf-preset="45m"', false)
+            ->assertSee('data-chart-candle-type="time"', false)
+            ->assertSee('data-chart-candle-type="ticks"', false)
+            ->assertSee('data-chart-candle-type="range"', false)
+            ->assertSee('data-chart-candle-panel="time"', false)
+            ->assertSee('data-chart-candle-panel="ticks"', false)
+            ->assertSee('data-chart-candle-panel="range"', false)
+            ->assertSee('data-chart-candle-size="ticks"', false)
+            ->assertSee('data-chart-candle-value="5"', false)
+            ->assertSee('data-chart-candle-value="25"', false)
+            ->assertSee('data-chart-candle-value="250"', false)
+            ->assertSee('data-chart-candle-value="1000"', false)
+            ->assertSee('data-chart-candle-value="2000"', false)
+            ->assertSee('data-chart-candle-value="100"', false)
+            ->assertSee('data-chart-candle-multiplier="0.5"', false)
+            ->assertSee('data-chart-range-base', false)
+            ->assertSee('data-chart-ticks-custom-input', false)
+            ->assertSee('data-chart-ticks-custom-apply', false)
+            ->assertSee('data-chart-ticks-custom-error', false)
+            ->assertSee('data-chart-ticks-saved', false)
+            ->assertSee('data-chart-range-custom-input', false)
+            ->assertSee('data-chart-range-custom-apply', false)
+            ->assertSee('data-chart-range-custom-error', false)
+            ->assertSee('data-chart-range-saved', false)
+            ->assertSee('data-chart-tf-amount', false)
+            ->assertSee('data-chart-tf-unit', false)
+            ->assertSee('name="chart-tf-unit"', false)
+            ->assertSee('chart-tf-unit-btn', false)
+            ->assertSee('data-chart-tf-saved', false)
+            ->assertSee('data-chart-tf-apply', false)
+            ->assertDontSee('<option value="s">Second</option>', false)
+            ->assertSee('Months', false)
+            ->assertSee('Years', false)
+            ->assertDontSee('data-chart-timeframe-select', false)
+            ->assertDontSee('data-chart-custom-timeframe', false)
+            ->assertSee('data-chart-fullscreen', false)
+            ->assertSee('data-chart-toolbar', false)
+            ->assertSee('data-chart-toolbar-prev', false)
+            ->assertSee('data-chart-toolbar-next', false)
+            ->assertSee('data-chart-toolbar-scroll', false)
+            ->assertSee('data-chart-toolbar-indicators', false)
+            ->assertSee('chart-toolbar-main', false)
+            ->assertSee('data-chart-toolbar-item', false)
+            ->assertSee('data-chart-legend-toggle', false)
+            ->assertSee('chart-legend-bar', false)
+            ->assertSee('data-chart-drawings-toggle', false)
+            ->assertSee('data-chart-drawings-count', false)
+            ->assertSee('data-chart-drawings-popup', false)
+            ->assertSee('data-chart-drawings-popup-count', false)
+            ->assertSee('data-chart-drawings-list', false)
+            ->assertSee('data-chart-drawings-empty', false)
+            ->assertSee("name: 'chart-drawings-list'", false)
+            ->assertSee('Select or delete drawings', false)
+            ->assertDontSee('data-chart-price-bar', false)
+            ->assertDontSee('data-chart-live-price', false)
+            ->assertSee('data-chart-volume-toggle', false)
+            ->assertSee('data-chart-view-controls', false)
+            ->assertSee('data-chart-mode-controls', false)
+            ->assertSee('chart-mode-corner', false)
+            ->assertSee('data-chart-view-mode-toggle', false)
+            ->assertSee('data-chart-mode-label="auto"', false)
+            ->assertDontSee('data-chart-mode-label="free"', false)
+            ->assertDontSee('chart-mode-switch__thumb', false)
+            ->assertDontSee('data-chart-timezone', false)
+            ->assertDontSee('data-chart-countdown', false)
+            ->assertSee('BTCUSDT', false);
+    }
+
+    public function test_chart_prompt_welcome_greets_the_logged_in_user_by_first_name(): void
+    {
+        $trader = User::factory()->create([
+            'role' => 'trader',
+            'first_name' => 'Rahul',
+            'last_name' => 'Sharma',
+            'preferred_currency' => 'USD',
+        ]);
+
+        $this->actingAs($trader)
+            ->get('/trader/chart')
+            ->assertOk()
+            ->assertSee('data-ai-user-name="Rahul"', false)
+            ->assertSee('ai-welcome__avatar-core">RS</span>', false)
+            ->assertSee('Hello, Rahul')
+            ->assertSee('Trader Bot · ready to help')
+            ->assertSee('<span class="ai-prompt__badge">Trader Bot</span>', false)
+            ->assertSee('Ask Trader Bot, Rahul…')
+            ->assertSee('data-ai-welcome-title', false)
+            ->assertSee('Quick prompts')
+            ->assertSee('Simple')
+            ->assertSee('Medium')
+            ->assertSee('Advanced')
+            ->assertSee('Chart 15m Karo')
+            ->assertSee('Swing Levels + Trend')
+            ->assertSee('Multi-Timeframe SMC')
+            ->assertSee('Quick timeframe switch · ek tap me')
+            ->assertSee('3 STH + 3 STL mark karke trend batao')
+            ->assertSee('1H STH/STL + 15m FVG · clean chart')
+            ->assertSee('data-ai-level="simple"', false)
+            ->assertSee('data-ai-level="medium"', false)
+            ->assertSee('data-ai-level="advanced"', false)
+            ->assertSee('data-ai-suggestion-template="{chart} ko 15m timeframe pe set karo"', false)
+            ->assertSee('data-ai-suggestion-template="{chart} pe latest 3 STH aur 3 STL mark karo aur short-term trend simple Hinglish me batao"', false)
+            ->assertSee('data-ai-suggestion-template="{focus} chart pe 1H candle ka STH/STL aur 15m ki FVG mark karo, overlays OFF rakho"', false)
+            ->assertDontSee('Chart Setup Ready Karo')
+            ->assertDontSee('Entry, SL aur Target')
+            ->assertDontSee('Latest 3 STH mark karo')
+            ->assertDontSee('Risk-reward entry aur SL batao')
+            ->assertDontSee('Good morning', false)
+            ->assertDontSee('copilot', false)
+            ->assertDontSee('Trader account');
+    }
+
+    public function test_chart_hides_trader_bot_icon_and_prompt_when_admin_disabled_access(): void
+    {
+        $trader = User::factory()->create([
+            'role' => 'trader',
+            'first_name' => 'Rahul',
+            'ai_access_enabled' => false,
+        ]);
+
+        $this->actingAs($trader)
+            ->get('/trader/chart')
+            ->assertOk()
+            ->assertSee('data-chart-workspace', false)
+            ->assertSee('data-chart-drawings-toggle', false)
+            ->assertDontSee('data-ai-layer', false)
+            ->assertDontSee('data-ai-mascot', false)
+            ->assertDontSee('data-ai-prompt', false)
+            ->assertDontSee('Ask Trader Bot, Rahul…')
+            ->assertDontSee('Mijan AI');
+    }
+
+    public function test_admin_keeps_trader_bot_icon_on_chart_even_when_flag_is_off(): void
+    {
+        $admin = User::factory()->admin()->create([
+            'ai_access_enabled' => false,
+        ]);
+
+        $this->actingAs($admin)
+            ->get('/admin/chart')
+            ->assertOk()
+            ->assertSee('data-ai-layer', false)
+            ->assertSee('data-ai-mascot', false)
+            ->assertSee('Ask Mijan AI', false);
+    }
+
+    public function test_admin_can_open_the_chart_page(): void
+    {
+        $admin = User::factory()->admin()->create();
+
+        $this->actingAs($admin)
+            ->get('/admin/chart')
+            ->assertOk()
+            ->assertSeeLivewire(ChartPage::class)
+            ->assertSee('data-chart-workspace', false);
+    }
+
+    public function test_trader_is_redirected_away_from_the_admin_chart(): void
+    {
+        $trader = User::factory()->create(['role' => 'trader']);
+
+        $this->actingAs($trader)
+            ->get('/admin/chart')
+            ->assertRedirect(route('trader.dashboard'));
+    }
+}

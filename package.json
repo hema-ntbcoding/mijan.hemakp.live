@@ -1,0 +1,30 @@
+{
+    "$schema": "https://www.schemastore.org/package.json",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "build": "vite build",
+        "dev": "vite",
+        "icons": "node scripts/generate-pwa-icons.mjs"
+    },
+    "devDependencies": {
+        "@tailwindcss/vite": "^4.3.5",
+        "axios": "^1.23.0",
+        "concurrently": "^10.1.0",
+        "laravel-vite-plugin": "^3.2.2",
+        "png-to-ico": "^3.0.2",
+        "sharp": "^0.35.6",
+        "tailwindcss": "^4.3.5",
+        "vite": "^8.4.5"
+    },
+    "optionalDependencies": {
+        "@laravel/multiplex": "^0.4.1"
+    },
+    "dependencies": {
+        "dayjs": "^1.11.23",
+        "flatpickr": "^4.6.13",
+        "html2canvas-pro": "^2.6.9",
+        "jspdf": "^4.2.1",
+        "lightweight-charts": "^5.4.0"
+    }
+}

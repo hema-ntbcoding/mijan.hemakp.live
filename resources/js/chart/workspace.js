@@ -1,0 +1,9335 @@
+import {
+    CandlestickSeries,
+    ColorType,
+    CrosshairMode,
+    HistogramSeries,
+    LineStyle,
+    createChart,
+} from 'lightweight-charts';
+import { fetchCandles, fetchReplay, fetchReplayAvailability, fetchReplayBounds } from './api';
+import { DrawingEngine } from './drawings/engine';
+import { drawingColor } from './drawings/painter';
+import { distanceFromValue, formatMoney, formatPositionPct, formatPositionRatio, positionMetrics, stopPriceFor, targetPriceFor, valueFromDistance } from './drawings/position';
+import { COLOR_PALETTE, DEFAULT_FONT_SIZE, FIB_LEVEL_LIMIT, FIB_MAX_LEVELS, FIB_MIN_LEVELS, clamp, coordinateRows, fibLevelsFor, isPositionTool, styleCapabilities, toolDef } from './drawings/tools';
+import { DEFAULT_BLOCK_SETTINGS, BLOCK_TYPES, computeBlockZones, normalizeBlockSettings, summarizeBlockZones } from './indicators/block-zones';
+import { DEFAULT_FVG_SETTINGS, FVG_TYPES, computeFvgZones, normalizeFvgSettings, summarizeFvgZones } from './indicators/fvg-zones';
+import { DEFAULT_SWING_LEVEL_SETTINGS, SWING_LEVEL_TYPES, computeSwingLevels, normalizeSwingLevelSettings, summarizeSwingLevels } from './indicators/swing-levels';
+import { InstrumentPicker } from './instrument-picker';
+import { MagicPromptBox } from './magic-prompt';
+import { QuoteLayer, QUOTE_PILL_EDGE } from './quote-layer';
+import { TimeframePicker } from './timeframe-picker';
+import { isDark, palette } from './theme';
+
+const INITIAL_LIMIT = 300;
+const HISTORY_LIMIT = 300;
+const HISTORY_PREFETCH_BARS = 80;
+const MAX_LOADED_CANDLES = 4200;
+const TRIM_TARGET_CANDLES = 3000;
+const TRIM_VIEWPORT_BUFFER = 350;
+const COUNTDOWN_TICK_MS = 250;
+const DRAW_DOCK_STORAGE_KEY = 'mijan:chart:draw-dock';
+const DRAW_PROPS_POPUP = 'chart-drawing-properties';
+const POSITION_RR_STORAGE_KEY = 'mijan:chart:position-rr-shortcuts';
+const DEFAULT_POSITION_RR_SHORTCUTS = [1, 2, 3, 4];
+const MAX_POSITION_RR_SHORTCUTS = 12;
+const VOLUME_STORAGE_KEY = 'mijan:chart:volume';
+const LEGEND_STORAGE_KEY = 'mijan:chart:legend';
+const VIEW_MODE_STORAGE_KEY = 'mijan:chart:view-mode';
+const VIEWPORT_STORAGE_KEY = 'mijan:chart:viewport';
+const FAVORITES_STORAGE_KEY = 'mijan:chart:favorites';
+const CANVAS_SETTINGS_STORAGE_KEY = 'mijan:chart:canvas-settings';
+const CANVAS_SETTINGS_POPUP = 'chart-canvas-settings';
+const LEVELS_STORAGE_KEY = 'mijan:chart:levels';
+const LEVELS_STORAGE_VERSION_KEY = 'mijan:chart:levels:version';
+const LEVELS_STORAGE_VERSION = '2';
+const LEVELS_POPUP = 'chart-levels';
+const FVG_STORAGE_KEY = 'mijan:chart:fvg';
+const FVG_POPUP = 'chart-fvg';
+const BLOCKS_STORAGE_KEY = 'mijan:chart:blocks';
+const BLOCKS_STORAGE_VERSION_KEY = 'mijan:chart:blocks:version';
+const BLOCKS_STORAGE_VERSION = '2';
+const BLOCKS_POPUP = 'chart-blocks';
+const DRAWINGS_POPUP = 'chart-drawings-list';
+const REPLAY_POPUP = 'chart-replay';
+const REPLAY_BASE_STEP_SECONDS = 60;
+const REPLAY_WIDGET_STORAGE_KEY = 'mijan:chart:replay-widget';
+const REPLAY_WIDGET_BASE_WIDTH = 280;
+const REPLAY_WIDGET_MIN_WIDTH = 210;
+const REPLAY_WIDGET_MAX_WIDTH = 420;
+const DRAWING_LIST_TOOL_LABELS = {
+    trend_line: 'Trend line',
+    horizontal_line: 'Horizontal line',
+    vertical_line: 'Vertical line',
+    price_range: 'Price range',
+    long_position: 'Long position',
+    short_position: 'Short position',
+    fib_retracement: 'Fib retracement',
+    rectangle: 'Rectangle',
+    circle: 'Ellipse',
+    brush: 'Pencil',
+    pin_point: 'Pin point',
+    fvg_zone: 'FVG zone',
+    candle_marker: 'Candle marker',
+    text: 'Text note',
+};
+const DEFAULT_CANVAS_SETTINGS = Object.freeze({
+    showTimer: true,
+    showSpread: true,
+    showAsk: true,
+    showBid: true,
+    upColor: null,
+    downColor: null,
+});
+const CANDLE_COLOR_PRESETS = [
+    { id: 'classic', label: 'Classic', up: '#10b981', down: '#ef4444' },
+    { id: 'mint', label: 'Mint', up: '#2dd4bf', down: '#fb7185' },
+    { id: 'ocean', label: 'Ocean', up: '#38bdf8', down: '#f97316' },
+    { id: 'violet', label: 'Violet', up: '#8b5cf6', down: '#f472b6' },
+];
+const QUOTE_CARD_GAP = 28;
+const DEFAULT_FOCUS_BARS = 140;
+const MIN_FOCUS_BARS = 12;
+const DEFAULT_BAR_SPACING = 10;
+const DEFAULT_RIGHT_BARS = 5;
+const QUOTE_BID_COLOR = '#f43f5e';
+const QUOTE_ASK_COLOR = '#10b981';
+const QUOTE_LINE_WIDTH = 2;
+
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&#39;');
+}
+
+function pad2(value) {
+    return String(Math.floor(value)).padStart(2, '0');
+}
+
+function isHexColor(value) {
+    return typeof value === 'string' && /^#[0-9a-fA-F]{6}$/.test(value);
+}
+
+function rgbaFromHex(hex, alpha) {
+    if (!isHexColor(hex)) {
+        return hex;
+    }
+
+    const int = parseInt(hex.slice(1), 16);
+
+    return `rgba(${(int >> 16) & 255}, ${(int >> 8) & 255}, ${int & 255}, ${alpha})`;
+}
+
+/**
+ * One chart workspace = toolbar + quote strip + OHLC legend + lightweight-charts canvas.
+ *
+ * Handles instrument / timeframe switching, lazy history loading, live candle polling,
+ * candle close countdown, bid/ask price lines, crosshair OHLC legend, theme sync and fullscreen.
+ */
+export class ChartWorkspace {
+    constructor(root) {
+        this.root = root;
+        this.config = JSON.parse(root.dataset.chartConfig || '{}');
+        this.specialFeatures = Array.isArray(this.config.special_features)
+            ? this.config.special_features.map(String)
+            : null;
+        this.dataUrl = this.config.dataUrl || '/chart/data/candles';
+        this.liveUrl = this.config.liveUrl || '/chart/data/live';
+        this.replayUrl = this.config.replayUrl || '/chart/data/replay';
+        this.replayBoundsUrl = this.config.replayBoundsUrl || '/chart/data/replay/bounds';
+        this.replayAvailabilityUrl = this.config.replayAvailabilityUrl || '/chart/data/replay/availability';
+        this.aiChatUrl = this.config.aiChatUrl || '/ai/chat';
+        this.digits = 2;
+
+        this.canvasEl = root.querySelector('[data-chart-canvas]');
+        this.instrumentPicker = null;
+        this.timeframePicker = null;
+        this.legendEl = root.querySelector('[data-chart-legend]');
+        this.loadingEl = root.querySelector('[data-chart-loading]');
+        this.historyLoadingEl = root.querySelector('[data-chart-history-loading]');
+        this.historyLoadingLabelEl = root.querySelector('[data-chart-history-loading-label]');
+        this.errorEl = root.querySelector('[data-chart-error]');
+        this.fsButton = root.querySelector('[data-chart-fullscreen]');
+        this.canvasSettingsBtn = root.querySelector('[data-chart-canvas-settings-toggle]');
+        this.rangeModeBtn = root.querySelector('[data-chart-range-tool-toggle]');
+        this.rangeHintEl = root.querySelector('[data-chart-range-hint]');
+        this.rangeMode = false;
+        this.levelsToggleBtn = root.querySelector('[data-chart-levels-toggle]');
+        this.levelsEnabledEl = root.querySelector('[data-chart-levels-enabled]');
+        this.levelsMarkInputs = Array.from(root.querySelectorAll('[data-chart-levels-mark]'));
+        this.levelsLineInputs = Array.from(root.querySelectorAll('[data-chart-levels-line]'));
+        this.levelsColorInputs = Array.from(root.querySelectorAll('[data-chart-levels-color]'));
+        this.levelsLabelInputs = Array.from(root.querySelectorAll('[data-chart-levels-label]'));
+        this.levelsCountEls = Array.from(root.querySelectorAll('[data-chart-levels-count]'));
+        this.levelsGreyUsedEl = root.querySelector('[data-chart-levels-grey-used]');
+        this.levelsShowUsedEl = root.querySelector('[data-chart-levels-show-used]');
+        this.levelsUsedColorEl = root.querySelector('[data-chart-levels-used-color]');
+        this.levelsUsedLabelEl = root.querySelector('[data-chart-levels-used-label]');
+        this.levelsOpacityEl = root.querySelector('[data-chart-levels-opacity]');
+        this.levelsOpacityValueEl = root.querySelector('[data-chart-levels-opacity-value]');
+        this.levelsSummaryEl = root.querySelector('[data-chart-levels-summary]');
+        this.levelsResetBtn = root.querySelector('[data-chart-levels-reset]');
+        this.levelsState = normalizeSwingLevelSettings(null);
+        this.swingLevels = [];
+        this.fvgToggleBtn = root.querySelector('[data-chart-fvg-toggle]');
+        this.fvgEnabledEl = root.querySelector('[data-chart-fvg-enabled]');
+        this.fvgTypeInputs = Array.from(root.querySelectorAll('[data-chart-fvg-type]'));
+        this.fvgColorInputs = Array.from(root.querySelectorAll('[data-chart-fvg-color]'));
+        this.fvgLabelInputs = Array.from(root.querySelectorAll('[data-chart-fvg-label]'));
+        this.fvgCountEls = Array.from(root.querySelectorAll('[data-chart-fvg-count]'));
+        this.fvgMidlineEl = root.querySelector('[data-chart-fvg-midline]');
+        this.fvgUnmitigatedEl = root.querySelector('[data-chart-fvg-unmitigated]');
+        this.fvgGreyUsedEl = root.querySelector('[data-chart-fvg-grey-used]');
+        this.fvgShowUsedEl = root.querySelector('[data-chart-fvg-show-used]');
+        this.fvgUsedColorEl = root.querySelector('[data-chart-fvg-used-color]');
+        this.fvgUsedLabelEl = root.querySelector('[data-chart-fvg-used-label]');
+        this.fvgFillOpacityEl = root.querySelector('[data-chart-fvg-fill-opacity]');
+        this.fvgFillOpacityValueEl = root.querySelector('[data-chart-fvg-fill-opacity-value]');
+        this.fvgSummaryEl = root.querySelector('[data-chart-fvg-summary]');
+        this.fvgResetBtn = root.querySelector('[data-chart-fvg-reset]');
+        this.fvgState = normalizeFvgSettings(null);
+        this.fvgZones = [];
+        this.blocksToggleBtn = root.querySelector('[data-chart-blocks-toggle]');
+        this.blocksEnabledEl = root.querySelector('[data-chart-blocks-enabled]');
+        this.blocksTypeInputs = Array.from(root.querySelectorAll('[data-chart-blocks-type]'));
+        this.blocksColorInputs = Array.from(root.querySelectorAll('[data-chart-blocks-color]'));
+        this.blocksLabelInputs = Array.from(root.querySelectorAll('[data-chart-blocks-label]'));
+        this.blocksCountEls = Array.from(root.querySelectorAll('[data-chart-blocks-count]'));
+        this.blocksMidlineEl = root.querySelector('[data-chart-blocks-midline]');
+        this.blocksUnmitigatedEl = root.querySelector('[data-chart-blocks-unmitigated]');
+        this.blocksGreyUsedEl = root.querySelector('[data-chart-blocks-grey-used]');
+        this.blocksShowUsedEl = root.querySelector('[data-chart-blocks-show-used]');
+        this.blocksUsedColorEl = root.querySelector('[data-chart-blocks-used-color]');
+        this.blocksUsedLabelEl = root.querySelector('[data-chart-blocks-used-label]');
+        this.blocksFillOpacityEl = root.querySelector('[data-chart-blocks-fill-opacity]');
+        this.blocksFillOpacityValueEl = root.querySelector('[data-chart-blocks-fill-opacity-value]');
+        this.blocksSummaryEl = root.querySelector('[data-chart-blocks-summary]');
+        this.blocksResetBtn = root.querySelector('[data-chart-blocks-reset]');
+        this.blocksState = normalizeBlockSettings(null);
+        this.blockZones = [];
+        this.replayToggleBtn = root.querySelector('[data-chart-replay-toggle]');
+        this.replayBarEl = root.querySelector('[data-chart-replay-bar]');
+        this.replayDragHandle = root.querySelector('[data-chart-replay-drag]');
+        this.replayResizeHandle = root.querySelector('[data-chart-replay-resize]');
+        this.replayPlayLabelEl = root.querySelector('[data-chart-replay-play-label]');
+        this.replayWidgetDrag = null;
+        this.replayWidgetResize = null;
+        this.replayWidgetResizeObserver = null;
+        this.onReplayWidgetDragMove = null;
+        this.onReplayWidgetDragEnd = null;
+        this.onReplayWidgetResizeMove = null;
+        this.onReplayWidgetResizeEnd = null;
+        this.replayAtInput = root.querySelector('[data-chart-replay-at]');
+        this.replayMsInput = root.querySelector('[data-chart-replay-ms]');
+        this.replayMsWrapEl = root.querySelector('[data-chart-replay-ms-wrap]');
+        this.replayBadgeLabelEl = root.querySelector('[data-chart-replay-badge-label]');
+        this.replayRangeEl = root.querySelector('[data-chart-replay-range]');
+        this.replayErrorEl = root.querySelector('[data-chart-replay-error]');
+        this.replayAvailabilityEl = root.querySelector('[data-chart-replay-availability]');
+        this.replayUseNearestBtn = root.querySelector('[data-chart-replay-use-nearest]');
+        this.replayTypeNoteEl = root.querySelector('[data-chart-replay-type-note]');
+        this.replayAvailabilityTimer = null;
+        this.replayAvailabilitySeq = 0;
+        this.replayAvailability = null;
+        this.replayStartBtn = root.querySelector('[data-chart-replay-start]');
+        this.replayQuickBtns = Array.from(root.querySelectorAll('[data-chart-replay-quick]'));
+        this.replayPlayBtn = root.querySelector('[data-chart-replay-play]');
+        this.replayStepBtn = root.querySelector('[data-chart-replay-step]');
+        this.replaySpeedSelect = root.querySelector('[data-chart-replay-speed]');
+        this.replayTimeEl = root.querySelector('[data-chart-replay-time]');
+        this.replayCountdownEl = root.querySelector('[data-chart-replay-countdown]');
+        this.replayExitBtn = root.querySelector('[data-chart-replay-exit]');
+        this.replayState = {
+            active: false,
+            playing: false,
+            busy: false,
+            mode: 'time',
+            speed: 1,
+            cursor: null,
+            cursorMs: null,
+            nextTimeMs: null,
+            bucketStart: null,
+            bucketEnd: null,
+            bucketStartMs: null,
+            bucketEndMs: null,
+            remainingSeconds: 0,
+            partial: false,
+            atEnd: false,
+            bounds: null,
+            boundsLoading: null,
+            timer: null,
+            uiTimer: null,
+            requestSeq: 0,
+            abort: null,
+        };
+        this.fsExpandIcon = root.querySelector('[data-chart-fs-expand]');
+        this.fsCollapseIcon = root.querySelector('[data-chart-fs-collapse]');
+        this.volumeToggleBtn = root.querySelector('[data-chart-volume-toggle]');
+        this.volumeVisible = true;
+        this.legendToggleBtn = root.querySelector('[data-chart-legend-toggle]');
+        this.legendVisible = true;
+        this.canvasSettings = { ...DEFAULT_CANVAS_SETTINGS };
+        this.canvasEls = null;
+        this.canvasSettingsPoint = null;
+        this.favorites = { enabled: false, tools: [], x: null, y: null };
+        this.favoritesEls = null;
+        this.favoriteButtons = [];
+        this.favoritesDrag = null;
+        this.onFavoritesDragMove = null;
+        this.onFavoritesDragEnd = null;
+        this.toolbarEl = root.querySelector('[data-chart-toolbar]');
+        this.toolbarScrollEl = root.querySelector('[data-chart-toolbar-scroll]');
+        this.toolbarIndicatorsEl = root.querySelector('[data-chart-toolbar-indicators]');
+        this.toolbarPrevBtn = root.querySelector('[data-chart-toolbar-prev]');
+        this.toolbarNextBtn = root.querySelector('[data-chart-toolbar-next]');
+        this.onToolbarResize = null;
+        this.viewControlsEl = root.querySelector('[data-chart-view-controls]');
+        this.jumpLatestBtn = root.querySelector('[data-chart-jump-latest]');
+        this.modeControlsEl = root.querySelector('[data-chart-mode-controls]');
+        this.modeToggleBtn = root.querySelector('[data-chart-view-mode-toggle]');
+        this.modeWatchTimer = null;
+        this.viewMode = 'auto';
+        this.scrolledBack = false;
+        this.gapTrackingReady = false;
+        this.viewportReady = false;
+        this.viewportSaveTimer = null;
+        this.restorePending = false;
+        this.restoreAlignTimer = null;
+        this.countdown = null;
+        this.viewAnimFrame = null;
+        this.seriesPriceLineVisible = true;
+        this.quoteLayer = null;
+        this.quotePrices = null;
+
+        this.drawingsUrl = this.config.drawingsUrl || '/chart/data/drawings';
+        this.toolButtons = Array.from(root.querySelectorAll('[data-chart-tool]'));
+        this.undoBtn = root.querySelector('[data-chart-draw-undo]');
+        this.redoBtn = root.querySelector('[data-chart-draw-redo]');
+        this.deleteBtn = root.querySelector('[data-chart-draw-delete]');
+        this.propsBtn = root.querySelector('[data-chart-draw-props]');
+        this.scopeBtn = root.querySelector('[data-chart-draw-scope]');
+        this.scopeLabel = root.querySelector('[data-chart-draw-scope-label]');
+        this.drawHintEl = root.querySelector('[data-chart-draw-hint]');
+        this.drawToastEl = root.querySelector('[data-chart-draw-toast]');
+        this.textEditorEl = root.querySelector('[data-chart-text-editor]');
+        this.quickEditBar = root.querySelector('[data-chart-quick-edit]');
+        this.quickEditPropsBtn = root.querySelector('[data-chart-quick-edit-properties]');
+        this.quickEditLockBtn = root.querySelector('[data-chart-quick-edit-lock]');
+        this.quickEditDuplicateBtn = root.querySelector('[data-chart-quick-edit-duplicate]');
+        this.quickEditDeleteBtn = root.querySelector('[data-chart-quick-edit-delete]');
+        this.quickEditRect = null;
+        this.quickEditKey = '';
+        this.drawDockEl = root.querySelector('[data-chart-draw-dock]');
+        this.drawToggleBtn = root.querySelector('[data-chart-draw-toggle]');
+        this.drawDockScrollEl = root.querySelector('[data-chart-draw-dock-scroll]');
+        this.drawDockCollapseIcon = root.querySelector('[data-chart-dock-collapse-icon]');
+        this.drawDockExpandIcon = root.querySelector('[data-chart-dock-expand-icon]');
+        this.drawDockHintEl = root.querySelector('[data-chart-dock-scrollhint]');
+        this.dockResizeObserver = null;
+        this.drawDockOpen = true;
+        this.drawToastTimer = null;
+        this.engine = null;
+        this.propsOpen = false;
+        this.propEls = null;
+        this.rrShortcuts = this.loadPositionRrShortcuts();
+        this.onPopupClosed = null;
+        this.drawingsToggleBtn = root.querySelector('[data-chart-drawings-toggle]');
+        this.drawingsCountEl = root.querySelector('[data-chart-drawings-count]');
+        this.drawingsPopupEl = root.querySelector('[data-chart-drawings-popup]');
+        this.drawingsListEl = root.querySelector('[data-chart-drawings-list]');
+        this.drawingsEmptyEl = root.querySelector('[data-chart-drawings-empty]');
+        this.drawingsPopupCountEl = root.querySelector('[data-chart-drawings-popup-count]');
+        this.drawingsListSignature = '';
+        this.drawingsFocusTimer = null;
+        this.onDrawingsPopupClosed = null;
+        this.onDrawingsListClick = null;
+
+        try {
+            const saved = window.localStorage.getItem(DRAW_DOCK_STORAGE_KEY);
+
+            if (saved === '0' || saved === '1') {
+                this.drawDockOpen = saved === '1';
+            }
+        } catch (error) {
+            // Storage unavailable — keep the dock open by default.
+        }
+
+        try {
+            const savedVolume = window.localStorage.getItem(VOLUME_STORAGE_KEY);
+
+            if (savedVolume === '0' || savedVolume === '1') {
+                this.volumeVisible = savedVolume === '1';
+            }
+        } catch (error) {
+            // Storage unavailable — keep the volume histogram on by default.
+        }
+
+        try {
+            const savedLegend = window.localStorage.getItem(LEGEND_STORAGE_KEY);
+
+            if (savedLegend === '0' || savedLegend === '1') {
+                this.legendVisible = savedLegend === '1';
+            }
+        } catch (error) {
+            // Storage unavailable — keep the OHLC legend visible by default.
+        }
+
+        try {
+            const savedMode = window.localStorage.getItem(VIEW_MODE_STORAGE_KEY);
+
+            if (savedMode === 'free' || savedMode === 'auto') {
+                this.viewMode = savedMode;
+            }
+        } catch (error) {
+            // Storage unavailable — default view mode is Auto.
+        }
+
+        this.instrument = this.config.default_instrument || null;
+        this.timeframe = this.config.default_timeframe || '1m';
+        this.timeframeToken = this.timeframe;
+        this.candleType = 'time';
+        this.candleSize = null;
+
+        this.candles = [];
+        this.hasMore = false;
+        this.hasMoreNewer = false;
+        this.loadingOlder = false;
+        this.loadingNewer = false;
+        this.trimmedNewer = false;
+        this.trimmedOlder = false;
+        this.requestSeq = 0;
+        this.abortController = null;
+        this.expanded = false;
+
+        this.liveEnabled = false;
+        this.polling = false;
+        this.pollTimer = null;
+        this.countdownTimer = null;
+        this.lastZeroPollAt = 0;
+        this.hoverCandle = null;
+        this.bidLine = null;
+        this.askLine = null;
+        this.drawingAxisLines = [];
+        this.drawingAxisSignature = '';
+        this.pendingAxisLabels = [];
+        this.axisLabelFrame = null;
+        this.destroyed = false;
+
+        this.onKeydown = (event) => {
+            if (event.key !== 'Escape') {
+                return;
+            }
+
+            if (this.instrumentPicker?.isOpen) {
+                this.instrumentPicker.close({ focusTrigger: true });
+
+                return;
+            }
+
+            if (this.timeframePicker?.isOpen) {
+                this.timeframePicker.close({ focusTrigger: true });
+
+                return;
+            }
+
+            const popupStore = window.Alpine?.store?.('popup');
+
+            if (popupStore?.isOpen?.(REPLAY_POPUP)) {
+                popupStore.close(REPLAY_POPUP);
+                this.replayToggleBtn?.focus({ preventScroll: true });
+
+                return;
+            }
+
+            if (popupStore?.isOpen?.(DRAWINGS_POPUP)) {
+                popupStore.close(DRAWINGS_POPUP);
+                this.drawingsToggleBtn?.focus({ preventScroll: true });
+
+                return;
+            }
+
+            if (this.engine?.handleEscape?.()) {
+                return;
+            }
+
+            if (this.expanded) {
+                this.setExpanded(false);
+            }
+        };
+        this.onFullscreenChange = () => {
+            this.updateFullscreenIcon(document.fullscreenElement === this.root || this.expanded);
+        };
+
+        this.loadCanvasSettings();
+        this.buildChart();
+        this.setVolumeVisible(this.volumeVisible);
+        this.initDrawingEngine();
+        this.initLevels();
+        this.initFvg();
+        this.initBlocks();
+        this.initReplay();
+        this.applySpecialFeatureAccess();
+        this.initDrawingProperties();
+        this.initCanvasSettings();
+        this.initInstrumentPicker();
+        this.initTimeframePicker();
+        this.bindEvents();
+        this.bindDrawingToolbar();
+        this.initFavorites();
+        this.initViewControls();
+        this.magicPrompt = new MagicPromptBox(this);
+        this.initToolbar();
+        this.syncToolbar();
+
+        if (this.instrument) {
+            this.loadInitial();
+        } else {
+            this.showError('Koi chart instrument available nahi hai. Pehle symbols seed karo ya dataset generate karo.');
+        }
+    }
+
+    /** Auto mode = auto price scale + follow the latest candle; Free mode = manual scale, drag up/down freely. */
+    get autoScroll() {
+        return this.viewMode === 'auto';
+    }
+
+    get freeScale() {
+        return this.viewMode === 'free';
+    }
+
+    buildChart() {
+        const p = palette(isDark());
+
+        this.chart = createChart(this.canvasEl, {
+            autoSize: true,
+            layout: {
+                background: { type: ColorType.Solid, color: 'transparent' },
+                textColor: p.text,
+                fontFamily: "'Instrument Sans', ui-sans-serif, system-ui, sans-serif",
+                fontSize: 11,
+                attributionLogo: false,
+            },
+            grid: {
+                vertLines: { color: p.grid },
+                horzLines: { color: p.grid },
+            },
+            rightPriceScale: {
+                borderColor: p.border,
+                autoScale: !this.freeScale,
+                scaleMargins: { top: 0.08, bottom: this.volumeVisible ? 0.26 : 0.08 },
+            },
+            timeScale: {
+                borderColor: p.border,
+                timeVisible: true,
+                secondsVisible: false,
+                rightOffset: 6,
+                minBarSpacing: 1.5,
+                // The workspace owns following the latest bar (Auto toggle), so the library must not shift on its own.
+                shiftVisibleRangeOnNewBar: false,
+            },
+            crosshair: {
+                mode: CrosshairMode.Normal,
+                vertLine: { color: p.crosshair, width: 1, style: LineStyle.Dashed, labelBackgroundColor: p.label },
+                horzLine: { color: p.crosshair, width: 1, style: LineStyle.Dashed, labelBackgroundColor: p.label },
+            },
+            // vertTouchDrag must stay on: the library treats vertical drags on the price axis as page scroll otherwise.
+            handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true },
+            handleScale: { axisPressedMouseMove: { time: true, price: true }, mouseWheel: true, pinch: true },
+            localization: { priceFormatter: (price) => price.toFixed(this.digits) },
+        });
+
+        const colors = this.candleColors();
+
+        this.candleSeries = this.chart.addSeries(CandlestickSeries, {
+            upColor: colors.up,
+            downColor: colors.down,
+            wickUpColor: colors.up,
+            wickDownColor: colors.down,
+            borderVisible: false,
+            priceFormat: this.priceFormat(),
+        });
+
+        this.quoteLayer = new QuoteLayer(this.candleSeries, {
+            prices: () => this.quotePrices,
+            countdown: () => this.countdown,
+            digits: () => this.digits,
+            settings: () => this.canvasSettings,
+        });
+        this.candleSeries.attachPrimitive(this.quoteLayer);
+
+        this.volumeSeries = this.chart.addSeries(HistogramSeries, {
+            priceScaleId: 'volume',
+            priceFormat: { type: 'volume' },
+            lastValueVisible: false,
+            priceLineVisible: false,
+            visible: this.volumeVisible,
+        });
+
+        this.chart.priceScale('volume').applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
+
+        this.updateTimezonePosition();
+        this.chart.timeScale().subscribeSizeChange(() => this.updateTimezonePosition());
+
+        if (typeof ResizeObserver !== 'undefined') {
+            this.canvasResizeObserver = new ResizeObserver(() => {
+                window.requestAnimationFrame(() => {
+                    this.updateTimezonePosition();
+                    this.updateToolbarScroll();
+                });
+            });
+            this.canvasResizeObserver.observe(this.canvasEl);
+        }
+    }
+
+    updateTimezonePosition() {
+        if (!this.chart) {
+            return;
+        }
+
+        const right = Math.round(this.chart.priceScale('right').width()) + 6;
+        const bottom = Math.round(this.chart.timeScale().height()) + 8;
+
+        if (this.viewControlsEl) {
+            this.viewControlsEl.style.right = `${right}px`;
+            this.viewControlsEl.style.bottom = `${bottom}px`;
+        }
+
+        if (this.restorePending && this.gapTrackingReady) {
+            this.alignFollowingGap();
+        }
+    }
+
+    priceFormat() {
+        return { type: 'price', precision: this.digits, minMove: Math.pow(10, -this.digits) };
+    }
+
+    initInstrumentPicker() {
+        const instruments = [
+            ...(this.config.symbols || []).map((symbol) => ({
+                key: symbol.key,
+                code: symbol.code,
+                name: symbol.name || '',
+                market_type: symbol.market_type || null,
+                source: symbol.source || 'other',
+                source_name: symbol.source_name || '',
+                type: 'symbol',
+                digits: Number(symbol.digits) || 2,
+                badge: symbol.source_name || '',
+                keywords: 'live symbol',
+            })),
+            ...(this.config.datasets || []).map((dataset) => ({
+                key: dataset.key,
+                code: dataset.code,
+                name: dataset.name || '',
+                market_type: dataset.market_type || 'synthetic',
+                source: dataset.source || 'custom',
+                source_name: dataset.source_name || '',
+                type: 'dataset',
+                digits: Number(dataset.digits) || 2,
+                badge: 'Custom',
+                keywords: 'dataset custom',
+            })),
+        ];
+
+        this.instrumentPicker = new InstrumentPicker({
+            root: this.root,
+            instruments,
+            allowedTypes: this.config.market_types || null,
+            searchUrl: this.config.searchUrl || '/chart/data/search',
+            onSelect: (key) => {
+                if (this.instrument === key) {
+                    return;
+                }
+
+                // A manual (Free) price range belongs to the previous instrument — start the new one auto-fitted.
+                this.setViewMode('auto');
+                this.instrument = key;
+                this.loadInitial();
+            },
+        });
+
+        if (this.instrument) {
+            this.instrumentPicker.setValue(this.instrument);
+        }
+    }
+
+    initTimeframePicker() {
+        this.timeframePicker = new TimeframePicker({
+            root: this.root,
+            initial: this.timeframe,
+            limits: this.config.custom_timeframes?.limits || {},
+            standards: this.config.timeframes || [],
+            enabled: this.config.custom_timeframes?.enabled !== false,
+            candleTypes: this.config.candle_types || {},
+            digits: this.digits,
+            price: this.referencePrice(),
+            instrument: this.instrument,
+            onSelect: (token) => this.selectTimeframe(token),
+            onCandleTypeSelect: (type, size) => this.selectCandleType(type, size),
+        });
+    }
+
+    isMicroCandleType() {
+        return this.candleType === 'ticks' || this.candleType === 'range';
+    }
+
+    referencePrice() {
+        const last = this.candles[this.candles.length - 1];
+
+        if (last && Number(last.close) > 0) {
+            return Number(last.close);
+        }
+
+        const bid = Number(this.quotePrices?.bid);
+        const ask = Number(this.quotePrices?.ask);
+
+        if (bid > 0 && ask > 0) {
+            return (bid + ask) / 2;
+        }
+
+        return bid > 0 ? bid : 0;
+    }
+
+    selectCandleType(type, size = null) {
+        const nextType = ['time', 'ticks', 'range'].includes(type) ? type : 'time';
+
+        if (nextType === 'time') {
+            if (this.candleType === 'time') {
+                this.syncToolbar();
+
+                return Promise.resolve();
+            }
+
+            this.candleType = 'time';
+            this.candleSize = null;
+            this.syncToolbar();
+
+            if (this.replayState.active) {
+                return this.exitReplay();
+            }
+
+            return this.loadInitial();
+        }
+
+        let nextSize = size;
+
+        if (nextType === 'ticks') {
+            nextSize = Math.max(1, Math.round(Number(nextSize) || Number(this.config.candle_types?.ticks?.default) || 100));
+        } else if (nextType === 'range') {
+            nextSize = Number(nextSize) > 0 ? Number(nextSize) : null;
+        }
+
+        if (
+            this.candleType === nextType
+            && this.candleSize !== null
+            && nextSize !== null
+            && Math.abs(Number(this.candleSize) - Number(nextSize)) < 1e-12
+        ) {
+            this.syncToolbar();
+
+            return Promise.resolve();
+        }
+
+        this.candleType = nextType;
+        this.candleSize = nextSize;
+        this.syncToolbar();
+
+        if (this.replayState.active) {
+            return this.exitReplay();
+        }
+
+        return this.loadInitial();
+    }
+
+    selectTimeframe(token) {
+        const next = String(token || '').trim();
+        const wasMicro = this.candleType !== 'time';
+        const replayWasMicro = this.isMicroReplayActive();
+
+        if (wasMicro) {
+            this.candleType = 'time';
+            this.candleSize = null;
+        }
+
+        if (!next || (next === this.timeframe && !wasMicro)) {
+            return Promise.resolve();
+        }
+
+        this.timeframe = next;
+        this.timeframeToken = next;
+        this.syncToolbar();
+
+        if (this.replayState.active && this.instrument) {
+            if (this.isSecondsTimeframe(next) || replayWasMicro) {
+                return this.exitReplay();
+            }
+
+            const wasPlaying = this.replayState.playing;
+
+            this.pauseReplay();
+
+            return this.loadReplaySnapshot({
+                limit: INITIAL_LIMIT,
+                asOf: this.replayState.cursor,
+                initial: true,
+            }).then(() => {
+                if (wasPlaying && this.replayState.active) {
+                    this.playReplay();
+                }
+            });
+        }
+
+        return this.loadInitial();
+    }
+
+    selectInstrument(key) {
+        const next = String(key || '').trim();
+        const known = [...(this.config.symbols || []), ...(this.config.datasets || [])].find((entry) => entry.key === next);
+
+        if (!known && !/^(symbol|dataset):\d+$/.test(next)) {
+            return Promise.reject(new Error(`Unknown instrument: ${next}`));
+        }
+
+        if (next === this.instrument) {
+            return Promise.resolve();
+        }
+
+        if (this.replayState.active) {
+            this.pauseReplay();
+            this.stopReplayTimers();
+            this.replayState.active = false;
+            this.replayState.playing = false;
+            this.replayState.atEnd = false;
+            this.replayState.mode = 'time';
+            this.replayState.cursor = null;
+            this.replayState.cursorMs = null;
+            this.replayState.nextTimeMs = null;
+            this.replayState.bucketStartMs = null;
+            this.replayState.bucketEndMs = null;
+            this.syncReplayUi();
+        }
+
+        this.setViewMode('auto');
+        this.instrument = next;
+        this.replayState.bounds = null;
+        this.replayAtInput && (this.replayAtInput.value = '');
+        this.instrumentPicker?.setValue(next, known);
+
+        if (this.candleType === 'range') {
+            this.candleSize = null;
+        }
+
+        return this.loadInitial();
+    }
+
+    // ---------------------------------------------------------------- AI action API (chart tool layer)
+
+    /**
+     * Snapshot of instrument / timeframe / visible candles / drawings that the Trader Bot can use
+     * to plan markings. Returned objects are plain serializable data (safe to send to providers).
+     */
+    getChartContext({ includeDrawings = true } = {}) {
+        const entries = [...(this.config.symbols || []), ...(this.config.datasets || [])];
+        const instrumentMeta =
+            this.instrumentMeta?.key === this.instrument
+                ? this.instrumentMeta
+                : entries.find((entry) => entry.key === this.instrument) || null;
+        const last = this.candles[this.candles.length - 1] || null;
+        let range = null;
+
+        try {
+            const raw = this.chart?.timeScale()?.getVisibleLogicalRange?.();
+            range = raw ? { from: raw.from, to: raw.to } : null;
+        } catch (error) {
+            range = null;
+        }
+
+        const fromIndex = range ? Math.max(0, Math.ceil(range.from)) : null;
+        const toIndex = range ? Math.min(this.candles.length - 1, Math.floor(range.to)) : null;
+        const firstVisible = fromIndex !== null && fromIndex <= toIndex ? this.candles[fromIndex] : null;
+        const lastVisible = toIndex !== null && toIndex >= fromIndex ? this.candles[toIndex] : null;
+
+        return {
+            instrument: this.instrument,
+            instrumentMeta: instrumentMeta ? { ...instrumentMeta } : null,
+            timeframe: this.timeframeToken || this.timeframe,
+            timeframeMinutes: this.timeframeMinutes(),
+            candleType: this.candleType,
+            candleSize: this.candleSize,
+            digits: Number(this.digits) || 2,
+            viewMode: this.viewMode,
+            volumeVisible: !!this.volumeVisible,
+            legendVisible: !!this.legendVisible,
+            specialFeatures: this.specialFeatures,
+            availableTimeframes: Array.isArray(this.config.timeframes) ? [...this.config.timeframes] : [],
+            customTimeframes: {
+                enabled: this.config.custom_timeframes?.enabled !== false,
+                saved: this.timeframePicker?.saved ? [...this.timeframePicker.saved] : [],
+                limits: this.config.custom_timeframes?.limits || {},
+            },
+            indicators: {
+                levels: this.getIndicatorStateForAi('levels'),
+                fvg: this.getIndicatorStateForAi('fvg'),
+                blocks: this.getIndicatorStateForAi('blocks'),
+            },
+            replay: this.getReplayStateForAi(),
+            candleCount: this.candles.length,
+            latestCandle: last
+                ? {
+                    time: Number(last.time),
+                    open: Number(last.open),
+                    high: Number(last.high),
+                    low: Number(last.low),
+                    close: Number(last.close),
+                    volume: Number(last.volume) || 0,
+                }
+                : null,
+            firstVisibleCandleTime: firstVisible ? Number(firstVisible.time) : null,
+            lastVisibleCandleTime: lastVisible ? Number(lastVisible.time) : null,
+            visibleRange: range,
+            selectedDrawingId: this.engine?.selectedId ?? null,
+            activeTool: this.engine?.tool || 'cursor',
+            canUndo: (this.engine?.undoStack?.length || 0) > 0,
+            canRedo: (this.engine?.redoStack?.length || 0) > 0,
+            drawings: includeDrawings ? this.listDrawingsForAi() : [],
+        };
+    }
+
+    /**
+     * OHLCV slice (oldest → newest) for deterministic local scanners / AI analysis.
+     */
+    getCandlesForAi(limit = 500) {
+        const max = clamp(Math.floor(Number(limit) || 500), 1, 2000);
+
+        return this.candles.slice(-max).map((candle) => ({
+            time: Number(candle.time),
+            open: Number(candle.open),
+            high: Number(candle.high),
+            low: Number(candle.low),
+            close: Number(candle.close),
+            volume: Number(candle.volume) || 0,
+        }));
+    }
+
+    listDrawingsForAi(options = {}) {
+        return this.engine?.listDrawings(options) || [];
+    }
+
+    /**
+     * Plot one or many AI markings in a single undoable group. Each item follows the drawing
+     * shape: { tool, points, settings?, timeframe?, label? }.
+     */
+    createDrawingsForAi(items, options = {}) {
+        if (!this.engine) {
+            return Promise.reject(new Error('Drawing engine is not ready.'));
+        }
+
+        const list = Array.isArray(items) ? items : [items];
+        const source = options.source || 'ai';
+        const groupId = options.group_id !== undefined
+            ? options.group_id
+            : `ai-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+        const prepared = list.map((item) => ({
+            ...item,
+            source: item?.source ?? source,
+            group_id: item?.group_id !== undefined ? item.group_id : groupId,
+        }));
+
+        return this.engine.createDrawingsBatch(prepared, { ...options, source, group_id: groupId });
+    }
+
+    updateDrawingForAi(id, patch = {}) {
+        if (!this.engine) {
+            return Promise.reject(new Error('Drawing engine is not ready.'));
+        }
+
+        return this.engine.updateDrawingById(Number(id), patch);
+    }
+
+    async deleteDrawingsForAi(ids) {
+        if (!this.engine) {
+            throw new Error('Drawing engine is not ready.');
+        }
+
+        const snapshots = await this.engine.deleteDrawings(ids);
+
+        return { deleted: snapshots.length, drawings: snapshots };
+    }
+
+    focusDrawingForAi(id) {
+        if (!this.engine) {
+            return Promise.reject(new Error('Drawing engine is not ready.'));
+        }
+
+        const drawing = this.engine.findDrawing(Number(id));
+
+        if (!drawing) {
+            return Promise.reject(new Error(`Drawing ${id} not found.`));
+        }
+
+        this.engine.select(drawing.id);
+
+        try {
+            const logicals = drawing.points
+                .map((point) => this.engine.mapper.timeToLogical(point.time))
+                .filter((value) => value !== null && Number.isFinite(value));
+            const range = this.chart?.timeScale()?.getVisibleLogicalRange?.();
+
+            if (logicals.length > 0 && range) {
+                const span = Math.max(24, range.to - range.from);
+                const center = (Math.min(...logicals) + Math.max(...logicals)) / 2;
+                this.chart.timeScale().setVisibleLogicalRange({ from: center - span / 2, to: center + span / 2 });
+            }
+        } catch (error) {
+            // Selection still works even if the range scroll fails.
+        }
+
+        return Promise.resolve(this.engine.listDrawings().find((item) => item.id === drawing.id) || null);
+    }
+
+    getViewStateForAi() {
+        return {
+            mode: this.viewMode === 'free' ? 'free' : 'auto',
+            volume_visible: !!this.volumeVisible,
+            legend_visible: !!this.legendVisible,
+            scrolled_back: !!this.scrolledBack,
+        };
+    }
+
+    getIndicatorStateForAi(indicator) {
+        const map = {
+            levels: { allowed: this.isFeatureAllowed('levels'), state: this.levelsState },
+            fvg: { allowed: this.isFeatureAllowed('fvg'), state: this.fvgState },
+            blocks: { allowed: this.isFeatureAllowed('blocks'), state: this.blocksState },
+        };
+        const key = String(indicator || '').toLowerCase();
+        const entry = map[key];
+
+        if (!entry) {
+            throw new Error(`Unknown indicator "${indicator}". Valid indicators: levels, fvg, blocks.`);
+        }
+
+        let settings = {};
+
+        try {
+            settings = JSON.parse(JSON.stringify(entry.state || {}));
+        } catch (error) {
+            settings = {};
+        }
+
+        return { allowed: !!entry.allowed, settings };
+    }
+
+    configureIndicatorForAi(indicator, patch = {}) {
+        const key = String(indicator || '').toLowerCase();
+
+        if (!['levels', 'fvg', 'blocks', 'all'].includes(key)) {
+            throw new Error(`Unknown indicator "${indicator}". Valid indicators: levels, fvg, blocks, all.`);
+        }
+
+        const source = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {};
+        const nestedSettings = source.settings && typeof source.settings === 'object' && !Array.isArray(source.settings)
+            ? source.settings
+            : {};
+        const settings = { ...source, ...nestedSettings };
+        const bool = (value) => (value === true || value === 'true' ? true : (value === false || value === 'false' ? false : undefined));
+
+        if (key === 'all') {
+            const enabled = bool(settings.enabled);
+
+            if (enabled === undefined) {
+                throw new Error('indicator "all" requires enabled true or false (e.g. enabled:false for Clean kro / sab overlays band).');
+            }
+
+            const indicators = {};
+
+            for (const one of ['levels', 'fvg', 'blocks']) {
+                if (!this.isFeatureAllowed(one)) {
+                    indicators[one] = { allowed: false, enabled: false };
+
+                    continue;
+                }
+
+                const result = this.configureIndicatorForAi(one, { enabled });
+                indicators[one] = { allowed: result.allowed, enabled: result.settings?.enabled === true };
+            }
+
+            return { indicator: 'all', enabled, indicators };
+        }
+
+        if (!this.isFeatureAllowed(key)) {
+            throw new Error(`${key} indicator is not enabled for this account.`);
+        }
+
+        const clean = {};
+        const globalKeys = key === 'levels'
+            ? ['enabled', 'greyUsed', 'showUsed', 'usedColor', 'usedLabel', 'opacity']
+            : ['enabled', 'midline', 'unmitigatedOnly', 'greyUsed', 'showUsed', 'usedColor', 'usedLabel', 'fillOpacity'];
+
+        for (const field of globalKeys) {
+            if (!Object.prototype.hasOwnProperty.call(settings, field) || settings[field] === undefined) {
+                continue;
+            }
+
+            if (['enabled', 'greyUsed', 'showUsed', 'midline', 'unmitigatedOnly'].includes(field)) {
+                const parsed = bool(settings[field]);
+
+                if (parsed !== undefined) {
+                    clean[field] = parsed;
+                }
+            } else {
+                clean[field] = settings[field];
+            }
+        }
+
+        if (Object.prototype.hasOwnProperty.call(source, 'enabled') && source.enabled !== undefined && clean.enabled === undefined) {
+            const parsed = bool(source.enabled);
+
+            if (parsed !== undefined) {
+                clean.enabled = parsed;
+            }
+        }
+
+        if (settings.types !== undefined) {
+            if (!settings.types || typeof settings.types !== 'object' || Array.isArray(settings.types)) {
+                throw new Error('types must be an object keyed by indicator type.');
+            }
+
+            const typeDefs = key === 'levels' ? SWING_LEVEL_TYPES : key === 'fvg' ? FVG_TYPES : BLOCK_TYPES;
+            const valid = Object.fromEntries(typeDefs.map((item) => [item.key, item]));
+            const cleanTypes = {};
+
+            for (const [typeKey, rawPatch] of Object.entries(settings.types)) {
+                if (!valid[typeKey]) {
+                    throw new Error(`Unknown ${key} type "${typeKey}". Valid types: ${Object.keys(valid).join(', ')}.`);
+                }
+
+                const item = {};
+                const raw = rawPatch && typeof rawPatch === 'object' && !Array.isArray(rawPatch) ? rawPatch : {};
+
+                if (rawPatch === true || rawPatch === false) {
+                    if (key === 'levels') {
+                        item.mark = rawPatch;
+                        item.line = rawPatch;
+                    } else {
+                        item.visible = rawPatch;
+                    }
+                } else if (raw && typeof raw === 'object') {
+                    if (key === 'levels') {
+                        if (raw.visible !== undefined) {
+                            const parsed = bool(raw.visible);
+
+                            if (parsed !== undefined) {
+                                if (raw.mark === undefined) item.mark = parsed;
+                                if (raw.line === undefined) item.line = parsed;
+                            }
+                        }
+
+                        for (const field of ['mark', 'line']) {
+                            if (raw[field] !== undefined) {
+                                const parsed = bool(raw[field]);
+
+                                if (parsed !== undefined) item[field] = parsed;
+                            }
+                        }
+                    } else if (raw.visible !== undefined) {
+                        const parsed = bool(raw.visible);
+
+                        if (parsed !== undefined) item.visible = parsed;
+                    }
+
+                    if (raw.color !== undefined) item.color = raw.color;
+                    if (raw.label !== undefined) item.label = raw.label;
+                }
+
+                cleanTypes[typeKey] = item;
+            }
+
+            clean.types = cleanTypes;
+        }
+
+        if (Object.keys(clean).length === 0) {
+            throw new Error('Koi valid indicator setting nahi di. enabled, types, color, label, opacity etc. bhejo.');
+        }
+
+        if (key === 'levels') {
+            this.updateLevelsState(clean);
+        } else if (key === 'fvg') {
+            this.updateFvgState(clean);
+        } else {
+            this.updateBlocksState(clean);
+        }
+
+        return { indicator: key, ...this.getIndicatorStateForAi(key) };
+    }
+
+    getReplayStateForAi() {
+        const state = this.replayState || {};
+        const bounds = state.bounds;
+        const mode = state.mode || 'time';
+        const ms = ['ticks', 'range'].includes(mode);
+        const cursorMs = state.cursorMs !== null && state.cursorMs !== undefined && Number.isFinite(Number(state.cursorMs))
+            ? Number(state.cursorMs)
+            : null;
+        const iso = (value) => (value !== null && value !== undefined && Number.isFinite(Number(value))
+            ? new Date(Number(value) * 1000).toISOString()
+            : null);
+        const isoMs = (value) => (value !== null && value !== undefined && Number.isFinite(Number(value))
+            ? new Date(Number(value)).toISOString()
+            : null);
+        const microBounds = bounds?.unit === 'ms' && bounds.min_ms !== null && bounds.min_ms !== undefined && bounds.max_ms !== null && bounds.max_ms !== undefined;
+
+        return {
+            allowed: this.isFeatureAllowed('replay'),
+            instrument: this.instrument,
+            timeframe: this.timeframeToken || this.timeframe,
+            active: !!state.active,
+            playing: !!state.playing,
+            busy: !!state.busy,
+            at_end: !!state.atEnd,
+            speed: this.normalizeReplaySpeed(state.speed),
+            mode,
+            unit: ms ? 'ms' : 's',
+            candle_type: ms ? mode : 'time',
+            candle_size: ms ? this.candleSize : null,
+            cursor: state.cursor !== null && state.cursor !== undefined ? Number(state.cursor) : null,
+            cursor_ms: cursorMs,
+            cursor_utc: ms
+                ? isoMs(cursorMs)
+                : (state.cursor !== null && state.cursor !== undefined ? iso(state.cursor) : null),
+            cursor_label: ms
+                ? (cursorMs !== null ? this.formatReplayUtcMs(cursorMs) : null)
+                : (state.cursor !== null && state.cursor !== undefined ? this.formatReplayUtc(Number(state.cursor) - REPLAY_BASE_STEP_SECONDS) : null),
+            next_time_ms: state.nextTimeMs !== null && state.nextTimeMs !== undefined ? Number(state.nextTimeMs) : null,
+            remaining_seconds: Number(state.remainingSeconds) || 0,
+            partial: !!state.partial,
+            bounds: microBounds
+                ? {
+                    unit: 'ms',
+                    min: Number(bounds.min_ms),
+                    max: Number(bounds.max_ms),
+                    min_ms: Number(bounds.min_ms),
+                    max_ms: Number(bounds.max_ms),
+                    min_utc: isoMs(bounds.min_ms),
+                    max_utc: isoMs(bounds.max_ms),
+                }
+                : (bounds && bounds.min !== null && bounds.min !== undefined && bounds.max !== null && bounds.max !== undefined
+                    ? { min: Number(bounds.min), max: Number(bounds.max), min_utc: iso(bounds.min), max_utc: iso(bounds.max) }
+                    : null),
+        };
+    }
+
+    parseReplayDateForAi(value, withMs = false) {
+        const raw = String(value ?? '').trim();
+
+        if (!raw) {
+            return null;
+        }
+
+        if (/^\d{10,13}$/.test(raw)) {
+            const numeric = Number(raw);
+
+            if (withMs) {
+                return Math.floor(numeric > 99999999999 ? numeric : numeric * 1000);
+            }
+
+            return Math.floor(numeric > 99999999999 ? numeric / 1000 : numeric);
+        }
+
+        let candidate = raw.replace(' ', 'T');
+
+        if (/^\d{4}-\d{2}-\d{2}$/.test(candidate)) {
+            candidate += 'T00:00:00';
+        }
+
+        if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(candidate)) {
+            candidate += 'Z';
+        }
+
+        const parsed = Date.parse(candidate);
+
+        if (!Number.isFinite(parsed)) {
+            throw new Error(`Invalid date/time "${raw}". Use ISO UTC like 2026-12-24T12:00:00Z or at_epoch unix seconds.`);
+        }
+
+        return withMs ? Math.floor(parsed) : Math.floor(parsed / 1000);
+    }
+
+    async performReplayStart(picked, { speed = null, autoPlay = false, asMs = null } = {}) {
+        if (!this.isFeatureAllowed('replay')) {
+            throw new Error('Replay feature is not enabled for this account.');
+        }
+
+        if (picked === null || picked === undefined || !Number.isFinite(Number(picked))) {
+            throw new Error('Valid date and time required for replay.');
+        }
+
+        if (!this.instrument) {
+            throw new Error('Pehle instrument select karo.');
+        }
+
+        const micro = this.isMicroReplayMode();
+        const startAt = Math.floor(Number(picked));
+        const startMs = asMs !== null && asMs !== undefined && Number.isFinite(Number(asMs))
+            ? Math.floor(Number(asMs))
+            : startAt * 1000;
+        const bounds = await this.loadReplayBounds();
+
+        if (micro) {
+            if (bounds && bounds.unit === 'ms' && bounds.min_ms !== null && bounds.max_ms !== null && bounds.min_ms !== undefined && bounds.max_ms !== undefined
+                && (startMs < Number(bounds.min_ms) || startMs > Number(bounds.max_ms))) {
+                throw new Error(`Replay time available range (${this.formatReplayUtcMs(bounds.min_ms)} → ${this.formatReplayUtcMs(bounds.max_ms)}) ke andar choose karo.`);
+            }
+        } else if (bounds && bounds.min !== null && bounds.max !== null && bounds.min !== undefined && bounds.max !== undefined
+            && (startAt < Number(bounds.min) || startAt > Number(bounds.max))) {
+            throw new Error(`Replay time available range (${this.formatReplayUtc(bounds.min)} → ${this.formatReplayUtc(bounds.max)}) ke andar choose karo.`);
+        }
+
+        const availability = await this.loadReplayAvailability(micro ? startMs : startAt).catch(() => null);
+
+        if (availability && !availability.in_bounds) {
+            const availMs = availability.unit === 'ms';
+            const min = availMs ? availability.min_ms : availability.min;
+            const max = availMs ? availability.max_ms : availability.max;
+            const minLabel = availMs ? this.formatReplayUtcMs(min) : this.formatReplayUtc(min);
+            const maxLabel = availMs ? this.formatReplayUtcMs(max) : this.formatReplayUtc(max);
+
+            throw new Error(`Replay time available range (${minLabel} → ${maxLabel}) ke andar choose karo.`);
+        }
+
+        if (availability && !availability.available) {
+            throw new Error(this.replayMissingDataMessage(availability));
+        }
+
+        let switchedForReplay = false;
+
+        if (!micro && this.isSecondsTimeframe()) {
+            this.timeframe = '1m';
+            this.timeframeToken = '1m';
+            switchedForReplay = true;
+        }
+
+        if (switchedForReplay) {
+            this.syncToolbar();
+        }
+
+        this.pauseReplay();
+        this.stopReplayTimers();
+        this.setViewMode('auto');
+        this.replayState.active = true;
+        this.replayState.playing = false;
+        this.replayState.atEnd = false;
+        this.replayState.mode = micro ? this.candleType : 'time';
+        this.replayState.cursor = micro ? null : startAt + REPLAY_BASE_STEP_SECONDS;
+        this.replayState.cursorMs = micro ? startMs : null;
+        this.replayState.nextTimeMs = null;
+        this.replayState.bucketStartMs = null;
+        this.replayState.bucketEndMs = null;
+        this.replayState.remainingSeconds = 0;
+        this.replayState.partial = false;
+        this.replayState.speed = this.normalizeReplaySpeed(speed ?? this.replaySpeedSelect?.value ?? this.replayState.speed);
+
+        if (this.replaySpeedSelect) {
+            this.replaySpeedSelect.value = String(this.replayState.speed);
+        }
+
+        this.syncReplayUi();
+
+        try {
+            await this.loadReplaySnapshot({
+                limit: INITIAL_LIMIT,
+                asOf: micro ? Math.floor(startMs / 1000) : this.replayState.cursor,
+                asOfMs: micro ? startMs : null,
+                initial: true,
+            });
+        } catch (error) {
+            this.replayState.active = false;
+            this.replayState.playing = false;
+            this.replayState.mode = 'time';
+            this.replayState.cursor = null;
+            this.replayState.cursorMs = null;
+            this.stopReplayTimers();
+            this.syncReplayUi();
+
+            if (switchedForReplay) {
+                this.loadInitial().catch(() => {});
+            }
+
+            throw error;
+        }
+
+        if (!this.replayState.active) {
+            throw new Error('Replay start cancel ho gaya.');
+        }
+
+        if (this.candles.length === 0) {
+            this.replayState.active = false;
+            this.replayState.playing = false;
+            this.replayState.mode = 'time';
+            this.replayState.cursor = null;
+            this.replayState.cursorMs = null;
+            this.stopReplayTimers();
+            this.syncReplayUi();
+
+            if (switchedForReplay) {
+                this.loadInitial().catch(() => {});
+            }
+
+            throw new Error('Is time par koi candle available nahi hai. Dusra time choose karo.');
+        }
+
+        const store = window.Alpine?.store?.('popup');
+
+        if (store?.isOpen?.(REPLAY_POPUP)) {
+            store.close(REPLAY_POPUP);
+        }
+
+        this.syncReplayUi();
+        this.startReplayUiTimer();
+
+        if (autoPlay) {
+            this.playReplay();
+        }
+
+        return true;
+    }
+
+    async controlReplayForAi(args = {}) {
+        const action = String(args.action || 'status').toLowerCase();
+
+        if (action === 'status') {
+            return { replay: this.getReplayStateForAi() };
+        }
+
+        if (!this.isFeatureAllowed('replay')) {
+            throw new Error('Replay feature is not enabled for this account.');
+        }
+
+        if (action === 'start') {
+            const micro = this.isMicroReplayMode();
+            let picked = null;
+            let asMs = null;
+
+            if (args.at_epoch !== undefined && args.at_epoch !== null && args.at_epoch !== '') {
+                const numeric = Number(args.at_epoch);
+
+                if (!Number.isFinite(numeric) || numeric <= 0) {
+                    throw new Error('at_epoch must be positive unix seconds.');
+                }
+
+                if (micro) {
+                    asMs = Math.floor(numeric > 99999999999 ? numeric : numeric * 1000);
+                    picked = Math.floor(asMs / 1000);
+                } else {
+                    picked = Math.floor(numeric > 99999999999 ? numeric / 1000 : numeric);
+                }
+            } else if (args.at_ms !== undefined && args.at_ms !== null && args.at_ms !== '' && micro) {
+                asMs = Math.floor(Number(args.at_ms));
+                if (!Number.isFinite(asMs) || asMs <= 0) {
+                    throw new Error('at_ms must be positive unix milliseconds.');
+                }
+                picked = Math.floor(asMs / 1000);
+            } else if (typeof args.at === 'string' && args.at.trim() !== '') {
+                if (micro) {
+                    asMs = this.parseReplayDateForAi(args.at, true);
+                    picked = Math.floor(asMs / 1000);
+                } else {
+                    picked = this.parseReplayDateForAi(args.at);
+                }
+            } else {
+                const bounds = await this.loadReplayBounds();
+                const value = micro ? this.defaultReplayStartValue(bounds) : this.defaultReplayStartTime(bounds);
+
+                if (value === null || value === undefined) {
+                    throw new Error('Replay history available nahi hai; at date/time do.');
+                }
+
+                if (micro) {
+                    asMs = Math.floor(value);
+                    picked = Math.floor(asMs / 1000);
+                } else {
+                    picked = value;
+                }
+            }
+
+            const speed = args.speed !== undefined && args.speed !== null && args.speed !== '' ? this.normalizeReplaySpeed(args.speed) : null;
+            const autoPlay = args.auto_play === true || args.auto_play === 'true';
+
+            await this.performReplayStart(picked, { speed, autoPlay, asMs: micro ? asMs : null });
+
+            return { replay: this.getReplayStateForAi() };
+        }
+
+        if (action === 'play') {
+            if (!this.replayState.active) {
+                throw new Error('Replay active nahi hai; pehle action "start" se replay start karo.');
+            }
+
+            if (this.replayState.atEnd) {
+                throw new Error('Replay history end pe hai; aage candle available nahi hai.');
+            }
+
+            if (args.speed !== undefined && args.speed !== null && args.speed !== '') {
+                this.replayState.speed = this.normalizeReplaySpeed(args.speed);
+
+                if (this.replaySpeedSelect) {
+                    this.replaySpeedSelect.value = String(this.replayState.speed);
+                }
+            }
+
+            this.playReplay();
+
+            return { replay: this.getReplayStateForAi() };
+        }
+
+        if (action === 'pause') {
+            this.pauseReplay();
+
+            return { replay: this.getReplayStateForAi() };
+        }
+
+        if (action === 'step') {
+            if (!this.replayState.active) {
+                throw new Error('Replay active nahi hai; pehle action "start" se replay start karo.');
+            }
+
+            if (this.replayState.atEnd) {
+                throw new Error('Replay history end pe hai; aage candle available nahi hai.');
+            }
+
+            if (this.replayState.busy) {
+                throw new Error('Replay abhi busy hai; thoda wait karke retry karo.');
+            }
+
+            this.pauseReplay();
+            await this.stepReplay();
+
+            return { replay: this.getReplayStateForAi() };
+        }
+
+        if (action === 'set_speed') {
+            if (args.speed === undefined || args.speed === null || args.speed === '' || !Number.isFinite(Number(args.speed))) {
+                throw new Error('speed required hai (0.25 to 2).');
+            }
+
+            this.replayState.speed = this.normalizeReplaySpeed(args.speed);
+
+            if (this.replaySpeedSelect) {
+                this.replaySpeedSelect.value = String(this.replayState.speed);
+            }
+
+            if (this.replayState.playing) {
+                this.scheduleReplayTick();
+            }
+
+            this.updateReplayCountdown();
+
+            return { replay: this.getReplayStateForAi() };
+        }
+
+        if (action === 'exit') {
+            if (this.replayState.active) {
+                await this.exitReplay();
+            } else {
+                this.syncReplayUi();
+            }
+
+            return { replay: this.getReplayStateForAi() };
+        }
+
+        throw new Error(`Unknown replay action "${action}". Use start, play, pause, step, set_speed, exit or status.`);
+    }
+
+    async setChartViewForAi(options = {}) {
+        const source = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+        const hasMode = source.mode !== undefined && source.mode !== null && source.mode !== '';
+
+        if (hasMode && !['auto', 'free'].includes(String(source.mode))) {
+            throw new Error('mode must be "auto" or "free".');
+        }
+
+        if (source.jump_to_latest !== undefined && typeof source.jump_to_latest !== 'boolean') {
+            throw new Error('jump_to_latest must be boolean.');
+        }
+
+        if (source.show_volume !== undefined && typeof source.show_volume !== 'boolean') {
+            throw new Error('show_volume must be boolean.');
+        }
+
+        if (source.show_ohlc_legend !== undefined && typeof source.show_ohlc_legend !== 'boolean') {
+            throw new Error('show_ohlc_legend must be boolean.');
+        }
+
+        if (hasMode) {
+            this.setViewMode(String(source.mode));
+        }
+
+        if (typeof source.show_volume === 'boolean' && this.volumeVisible !== source.show_volume) {
+            this.toggleVolume();
+        }
+
+        if (typeof source.show_ohlc_legend === 'boolean' && this.legendVisible !== source.show_ohlc_legend) {
+            this.toggleLegend();
+        }
+
+        if (source.jump_to_latest === true) {
+            await this.jumpToLatest();
+        }
+
+        return { view: this.getViewStateForAi() };
+    }
+
+    async drawingHistoryForAi(action) {
+        if (!this.engine) {
+            throw new Error('Drawing engine is not ready.');
+        }
+
+        const op = String(action || '').toLowerCase();
+
+        if (op === 'undo') {
+            if ((this.engine.undoStack?.length || 0) === 0) {
+                throw new Error('Undo ke liye koi drawing action available nahi hai.');
+            }
+
+            await this.engine.undo();
+        } else if (op === 'redo') {
+            if ((this.engine.redoStack?.length || 0) === 0) {
+                throw new Error('Redo ke liye koi drawing action available nahi hai.');
+            }
+
+            await this.engine.redo();
+        } else {
+            throw new Error('drawing_history action must be "undo" or "redo".');
+        }
+
+        return {
+            action: op,
+            can_undo: (this.engine.undoStack?.length || 0) > 0,
+            can_redo: (this.engine.redoStack?.length || 0) > 0,
+            drawings_count: this.listDrawingsForAi().length,
+        };
+    }
+
+    getChartStateForAi() {
+        const entries = [...(this.config.symbols || []), ...(this.config.datasets || [])];
+        const last = this.candles[this.candles.length - 1] || null;
+        const instrumentMeta = this.instrumentMeta?.key === this.instrument
+            ? this.instrumentMeta
+            : entries.find((entry) => entry.key === this.instrument) || null;
+
+        return {
+            instrument: this.instrument,
+            instrument_meta: instrumentMeta ? { ...instrumentMeta } : null,
+            timeframe: this.timeframeToken || this.timeframe,
+            timeframe_minutes: this.timeframeMinutes(),
+            candle_type: this.candleType,
+            candle_size: this.candleSize,
+            digits: Number(this.digits) || 2,
+            view: this.getViewStateForAi(),
+            special_features: this.specialFeatures,
+            timeframes: Array.isArray(this.config.timeframes) ? [...this.config.timeframes] : [],
+            custom_timeframes: {
+                enabled: this.config.custom_timeframes?.enabled !== false,
+                saved: this.timeframePicker?.saved ? [...this.timeframePicker.saved] : [],
+                limits: this.config.custom_timeframes?.limits || {},
+            },
+            available_instruments: entries.slice(0, 20).map((entry) => ({
+                key: entry.key,
+                code: entry.code,
+                name: entry.name || '',
+                type: entry.type || null,
+                market_type: entry.market_type || null,
+            })),
+            available_instruments_note: entries.length > 20
+                ? `${entries.length - 20} more accessible instruments — call set_instrument with a code/name to search all.`
+                : 'Use set_instrument with a code/name to search all accessible instruments.',
+            indicators: {
+                levels: this.getIndicatorStateForAi('levels'),
+                fvg: this.getIndicatorStateForAi('fvg'),
+                blocks: this.getIndicatorStateForAi('blocks'),
+            },
+            replay: this.getReplayStateForAi(),
+            drawings_count: this.listDrawingsForAi().length,
+            candles_count: this.candles.length,
+            latest_candle: last ? {
+                time: Number(last.time),
+                open: Number(last.open),
+                high: Number(last.high),
+                low: Number(last.low),
+                close: Number(last.close),
+            } : null,
+        };
+    }
+
+    resolveInstrumentKeyFromConfig(query) {
+        const raw = String(query || '').trim();
+        const lower = raw.toLowerCase();
+        const entries = [...(this.config.symbols || []), ...(this.config.datasets || [])];
+
+        if (!raw) {
+            return null;
+        }
+
+        const direct = entries.find((entry) => entry.key === raw);
+
+        if (direct) {
+            return direct.key;
+        }
+
+        if (/^(symbol|dataset):\d+$/.test(raw)) {
+            return raw;
+        }
+
+        const matched = entries.find((entry) => (
+            String(entry.code || '').trim().toLowerCase() === lower
+            || String(entry.name || '').trim().toLowerCase() === lower
+        ));
+
+        return matched ? matched.key : null;
+    }
+
+    async resolveInstrumentForAi(query) {
+        const raw = String(query || '').trim();
+
+        if (!raw) {
+            throw new Error('instrument key ya code required hai.');
+        }
+
+        const fromConfig = this.resolveInstrumentKeyFromConfig(raw);
+
+        if (fromConfig) {
+            return fromConfig;
+        }
+
+        if (/^(symbol|dataset):\d+$/.test(raw)) {
+            return raw;
+        }
+
+        const searchUrl = this.config.searchUrl || '/chart/data/search';
+        const params = new URLSearchParams({ q: raw, limit: '10' });
+        const response = await fetch(`${searchUrl}?${params.toString()}`, {
+            headers: { Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+            credentials: 'same-origin',
+        });
+        let payload = null;
+
+        try {
+            payload = await response.json();
+        } catch (error) {
+            payload = null;
+        }
+
+        if (!response.ok) {
+            throw new Error(payload?.message || `Instrument search failed (${response.status}).`);
+        }
+
+        const items = Array.isArray(payload?.items) ? payload.items : [];
+        const lower = raw.toLowerCase();
+        const exact = items.find((item) => (
+            String(item.key || '') === raw
+            || String(item.code || '').trim().toLowerCase() === lower
+            || String(item.name || '').trim().toLowerCase() === lower
+        ));
+        const chosen = exact || items[0];
+
+        if (!chosen || !chosen.key) {
+            throw new Error(`Instrument "${raw}" nahi mila ya aapke market access me nahi hai.`);
+        }
+
+        return String(chosen.key);
+    }
+
+    resolveTimeframeTokenForAi(token) {
+        const raw = String(token ?? '').trim();
+
+        if (!raw) {
+            throw new Error('Timeframe token required hai (jaise 15m, 1h, 4h, 1D).');
+        }
+
+        if (this.timeframePicker?.resolveToken) {
+            return this.timeframePicker.resolveToken(raw);
+        }
+
+        if (!/^\d{1,4}\s*[smMhHdDwWyY]$/.test(raw)) {
+            throw new Error(`Invalid timeframe "${raw}". Use tokens like 1s, 5s, 15m, 1h, 4h, 1D, 1W.`);
+        }
+
+        return raw.replace(/\s+/g, '');
+    }
+
+    async fetchCandlesForAiTimeframe(token, { limit = 140 } = {}) {
+        if (!this.instrument) {
+            throw new Error('Pehle instrument select karo.');
+        }
+
+        const next = this.resolveTimeframeTokenForAi(token);
+        const safeLimit = clamp(Math.floor(Number(limit) || 140), 1, 1500);
+        const payload = await fetchCandles(this.dataUrl, {
+            instrument: this.instrument,
+            timeframe: next,
+            limit: safeLimit,
+        });
+        const candles = (Array.isArray(payload?.candles) ? payload.candles : [])
+            .map((candle) => ({
+                time: Number(candle.time),
+                open: Number(candle.open),
+                high: Number(candle.high),
+                low: Number(candle.low),
+                close: Number(candle.close),
+                volume: Number(candle.volume) || 0,
+            }))
+            .filter((candle) => Number.isFinite(candle.time) && Number.isFinite(candle.open))
+            .sort((a, b) => a.time - b.time);
+
+        if (candles.length === 0) {
+            throw new Error(`Timeframe ${next} ke liye candles available nahi hain.`);
+        }
+
+        return { timeframe: String(payload?.timeframe || next), candles };
+    }
+
+    async selectTimeframeForAi(tokenOrAmount, unit = null, { saveCustom = false } = {}) {
+        const picker = this.timeframePicker;
+        let next;
+
+        if (picker?.resolveToken) {
+            next = picker.resolveToken(tokenOrAmount, unit);
+        } else {
+            const raw = String(tokenOrAmount ?? '').trim();
+            const match = /^(\d{1,4})\s*([smMhHdDwWyY])$/.exec(raw);
+
+            if (!match) {
+                throw new Error(`Unsupported timeframe: ${raw || '(empty)'}`);
+            }
+
+            next = match[1] + match[2];
+        }
+
+        const isStandard = picker?.standards?.has?.(next) || (Array.isArray(this.config.timeframes) && this.config.timeframes.includes(next));
+
+        if (picker && (saveCustom || !isStandard)) {
+            picker.ensureSaved(next);
+        }
+
+        picker?.setValue?.(next);
+        await this.selectTimeframe(next);
+        await this.engine?.waitForLoad?.();
+
+        const errorText = this.errorEl && !this.errorEl.classList.contains('hidden') ? this.errorEl.textContent.trim() : '';
+
+        if (errorText) {
+            throw new Error(errorText);
+        }
+
+        return this.getChartContext();
+    }
+
+    async selectCustomTimeframeForAi(action = {}) {
+        const hasAmount = action.amount !== undefined && action.amount !== null && action.amount !== '';
+        const token = typeof action.token === 'string' ? action.token.trim() : '';
+
+        if (!hasAmount && !token) {
+            throw new Error('amount + unit ya token required hai (jaise amount 7 unit m, ya token "7m").');
+        }
+
+        const context = hasAmount && action.unit
+            ? await this.selectTimeframeForAi(action.amount, action.unit, { saveCustom: true })
+            : await this.selectTimeframeForAi(token, null, { saveCustom: true });
+
+        return {
+            context,
+            saved_custom_timeframes: this.timeframePicker?.saved ? [...this.timeframePicker.saved] : [],
+        };
+    }
+
+    async selectInstrumentForAi(query) {
+        const key = await this.resolveInstrumentForAi(query);
+        await this.selectInstrument(key);
+        await this.engine?.waitForLoad?.();
+
+        const errorText = this.errorEl && !this.errorEl.classList.contains('hidden') ? this.errorEl.textContent.trim() : '';
+
+        if (errorText) {
+            throw new Error(errorText);
+        }
+
+        if (this.instrument !== key) {
+            throw new Error(`Instrument switch failed: ${key}`);
+        }
+
+        return this.getChartContext();
+    }
+
+    /**
+     * Single safe entry point for an AI gateway to run chart actions. Providers/LLMs should call
+     * this with structured actions instead of touching engine internals directly.
+     */
+    async runAiAction(action) {
+        if (!action || typeof action !== 'object' || typeof action.type !== 'string') {
+            throw new Error('AI action must be an object with a type.');
+        }
+
+        switch (action.type) {
+            case 'get_context':
+                return { context: this.getChartContext(action.options || {}) };
+            case 'get_chart_state':
+                return { state: this.getChartStateForAi() };
+            case 'get_candles':
+                return { candles: this.getCandlesForAi(action.limit || 500) };
+            case 'list_drawings':
+                return { drawings: this.listDrawingsForAi(action.options || {}) };
+            case 'create_drawings':
+                return { created: await this.createDrawingsForAi(action.drawings, action.options || {}) };
+            case 'update_drawing':
+                return { drawing: await this.updateDrawingForAi(action.id, action.patch || {}) };
+            case 'delete_drawings':
+                return await this.deleteDrawingsForAi(action.ids || []);
+            case 'focus_drawing':
+                return { drawing: await this.focusDrawingForAi(action.id) };
+            case 'set_timeframe':
+                return { context: await this.selectTimeframeForAi(action.timeframe) };
+            case 'set_custom_timeframe':
+                return await this.selectCustomTimeframeForAi(action);
+            case 'set_instrument':
+                return { context: await this.selectInstrumentForAi(action.instrument) };
+            case 'configure_indicator':
+                return { indicator: this.configureIndicatorForAi(action.indicator, action.patch || action) };
+            case 'control_replay':
+                return await this.controlReplayForAi(action);
+            case 'set_chart_view':
+                return await this.setChartViewForAi(action.options || action);
+            case 'drawing_history':
+                return await this.drawingHistoryForAi(action.action);
+            default:
+                throw new Error(`Unsupported AI action: ${action.type}`);
+        }
+    }
+
+    bindEvents() {
+        this.fsButton?.addEventListener('click', () => this.toggleFullscreen());
+        this.canvasSettingsBtn?.addEventListener('click', () => this.openCanvasSettings());
+        this.rangeModeBtn?.addEventListener('click', () => this.engine?.setRangeMode(!this.engine.rangeMode));
+        this.volumeToggleBtn?.addEventListener('click', () => this.toggleVolume());
+        this.legendToggleBtn?.addEventListener('click', () => this.toggleLegend());
+        this.toolbarPrevBtn?.addEventListener('click', () => this.stepToolbar(-1));
+        this.toolbarNextBtn?.addEventListener('click', () => this.stepToolbar(1));
+        this.toolbarScrollEl?.addEventListener('scroll', () => this.updateToolbarScroll(), { passive: true });
+        this.onToolbarResize = () => {
+            this.updateToolbarScroll();
+            this.clampFavoritesPosition();
+        };
+        window.addEventListener('resize', this.onToolbarResize);
+        this.jumpLatestBtn?.addEventListener('click', () => this.jumpToLatest());
+        this.modeToggleBtn?.addEventListener('click', () => this.toggleViewMode());
+        document.addEventListener('fullscreenchange', this.onFullscreenChange);
+        window.addEventListener('keydown', this.onKeydown);
+
+        this.canvasEl?.addEventListener('pointerdown', () => this.cancelViewAnimation(), { passive: true });
+        this.canvasEl?.addEventListener('wheel', () => this.cancelViewAnimation(), { passive: true });
+        this.chart.timeScale().subscribeVisibleLogicalRangeChange((range) => this.handleVisibleRangeChange(range));
+
+        // Keep the user's last zoom / manual price scale across reloads.
+        this.onPersistViewport = () => this.persistViewport();
+        this.onVisibilityForViewport = () => {
+            if (document.visibilityState === 'hidden') {
+                this.persistViewport();
+            }
+        };
+        this.onViewportInteractionEnd = () => {
+            this.watchManualPriceScale();
+            this.schedulePersistViewport();
+        };
+        window.addEventListener('beforeunload', this.onPersistViewport);
+        window.addEventListener('pagehide', this.onPersistViewport);
+        document.addEventListener('visibilitychange', this.onVisibilityForViewport);
+        this.canvasEl?.addEventListener('pointerup', this.onViewportInteractionEnd, { passive: true });
+        this.canvasEl?.addEventListener('touchend', this.onViewportInteractionEnd, { passive: true });
+        this.canvasEl?.addEventListener('wheel', this.onViewportInteractionEnd, { passive: true });
+
+        // Grabbing / pinching the price scale flips lightweight-charts' own autoScale off —
+        // catch that (even mid-drag) and switch to Free mode so the "Auto" button appears.
+        clearInterval(this.modeWatchTimer);
+        this.modeWatchTimer = window.setInterval(() => this.watchManualPriceScale(), 100);
+
+        // Crosshair OHLC legend
+        this.chart.subscribeCrosshairMove((param) => {
+            if (!param || !param.time || !param.point || param.point.x < 0 || param.point.y < 0) {
+                this.hoverCandle = null;
+                this.renderLastLegend();
+                return;
+            }
+
+            const bar = param.seriesData?.get(this.candleSeries);
+
+            if (!bar) {
+                this.hoverCandle = null;
+                this.renderLastLegend();
+                return;
+            }
+
+            const volume = this.volumeVisible ? (param.seriesData?.get(this.volumeSeries)?.value ?? null) : null;
+            this.hoverCandle = { time: param.time, ...bar, volume };
+            this.renderLegend(this.hoverCandle);
+        });
+
+        this.themeObserver = new MutationObserver(() => this.applyTheme());
+        this.themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+    }
+
+    syncToolbar() {
+        this.timeframePicker?.setContext({
+            timeframe: this.timeframe,
+            candleType: this.candleType,
+            candleSize: this.candleSize,
+            digits: this.digits,
+            price: this.referencePrice(),
+            instrument: this.instrument,
+        });
+        this.chart?.applyOptions({ timeScale: { secondsVisible: this.isSecondsTimeframe() || this.isMicroCandleType() } });
+        this.magicPrompt?.syncContext();
+        window.requestAnimationFrame(() => this.updateToolbarScroll());
+    }
+
+    isSecondsTimeframe(token = this.timeframe) {
+        return /^\d+s$/i.test(String(token || '').trim());
+    }
+
+    setLoading(show) {
+        if (!this.loadingEl) {
+            return;
+        }
+
+        this.loadingEl.classList.toggle('hidden', !show);
+        this.loadingEl.classList.toggle('flex', show);
+    }
+
+    setHistoryLoading(show, label = null) {
+        if (this.historyLoadingLabelEl && label) {
+            this.historyLoadingLabelEl.textContent = label;
+        }
+
+        if (!this.historyLoadingEl) {
+            return;
+        }
+
+        this.historyLoadingEl.classList.toggle('hidden', !show);
+        this.historyLoadingEl.classList.toggle('flex', show);
+    }
+
+    syncHistoryLoading() {
+        const show = this.loadingOlder || this.loadingNewer;
+        const label = this.loadingNewer ? 'Loading newer candles…' : 'Loading older candles…';
+
+        this.setHistoryLoading(show, label);
+    }
+
+    showError(message) {
+        if (!this.errorEl) {
+            return;
+        }
+
+        this.errorEl.textContent = message;
+        this.errorEl.classList.remove('hidden');
+    }
+
+    hideError() {
+        this.errorEl?.classList.add('hidden');
+    }
+
+    setDigits(digits) {
+        const next = Number.isFinite(Number(digits)) ? Number(digits) : 2;
+
+        if (next === this.digits) {
+            return;
+        }
+
+        this.digits = next;
+        this.candleSeries.applyOptions({ priceFormat: this.priceFormat() });
+        this.chart.applyOptions({ localization: { priceFormatter: (price) => price.toFixed(this.digits) } });
+        window.requestAnimationFrame(() => this.updateTimezonePosition());
+    }
+
+    // ---------------------------------------------------------------- trading-day helpers
+
+    timeframeMinutes() {
+        const match = /^(\d+)([smMhHdDwWyY])$/.exec(this.timeframe || '');
+
+        if (!match) {
+            return 1;
+        }
+
+        const rawUnit = match[2];
+        const unit = rawUnit === 'M' || rawUnit === 'Y' ? rawUnit : rawUnit.toLowerCase();
+        const multiplier = { s: 1 / 60, m: 1, h: 60, d: 1440, w: 10080, M: 43200, Y: 525600 }[unit] || 1;
+
+        return parseInt(match[1], 10) * multiplier;
+    }
+
+    timeframeSeconds() {
+        const match = /^(\d+)s$/i.exec(this.timeframe || '');
+
+        return match ? parseInt(match[1], 10) : Math.round(this.timeframeMinutes() * 60);
+    }
+
+    /**
+     * Timestamp of the candle close for a bucket starting at `lastTime`.
+     * Calendar months / years roll to the next UTC month / year start (matches the backend buckets);
+     * intraday / day / week tokens keep the fixed elapsed-minutes step.
+     */
+    timeframeCloseAt(lastTime) {
+        const match = /^(\d+)([smMhHdDwWyY])$/.exec(this.timeframe || '');
+
+        if (match && (match[2] === 'M' || match[2] === 'Y')) {
+            const amount = parseInt(match[1], 10);
+            const date = new Date(lastTime * 1000);
+
+            if (match[2] === 'M') {
+                return Math.floor(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + amount, 1) / 1000);
+            }
+
+            return Math.floor(Date.UTC(date.getUTCFullYear() + amount, 0, 1) / 1000);
+        }
+
+        if (match && String(match[2]).toLowerCase() === 's') {
+            return lastTime + parseInt(match[1], 10);
+        }
+
+        return lastTime + this.timeframeMinutes() * 60;
+    }
+
+    liveDelay() {
+        if (this.isMicroCandleType()) {
+            return 10000;
+        }
+
+        const seconds = this.timeframeSeconds();
+
+        if (seconds < 60) {
+            if (seconds <= 1) return 1000;
+            if (seconds <= 5) return 1500;
+            if (seconds <= 15) return 2500;
+
+            return 4000;
+        }
+
+        const minutes = this.timeframeMinutes();
+
+        if (minutes >= 1440) return 30000;
+        if (minutes >= 240) return 20000;
+        if (minutes >= 60) return 15000;
+        if (minutes >= 15) return 10000;
+        if (minutes >= 5) return 8000;
+
+        return 5000;
+    }
+
+    // ---------------------------------------------------------------- loading
+
+    async loadInitial() {
+        if (!this.instrument) {
+            return;
+        }
+
+        const seq = ++this.requestSeq;
+        this.abortController?.abort();
+        this.abortController = new AbortController();
+        this.loadingOlder = false;
+        this.loadingNewer = false;
+        this.hasMoreNewer = false;
+        this.trimmedNewer = false;
+        this.trimmedOlder = false;
+        this.setHistoryLoading(false);
+        this.hoverCandle = null;
+        this.gapTrackingReady = false;
+        this.viewportReady = false;
+        this.restorePending = false;
+        clearTimeout(this.restoreAlignTimer);
+        this.restoreAlignTimer = null;
+        this.cancelViewAnimation();
+        this.stopLiveTimers();
+        this.setLoading(true);
+        this.hideError();
+
+        try {
+            const payload = await fetchCandles(
+                this.dataUrl,
+                {
+                    instrument: this.instrument,
+                    timeframe: this.timeframe,
+                    limit: INITIAL_LIMIT,
+                    candleType: this.candleType,
+                    candleSize: this.candleSize,
+                },
+                this.abortController.signal
+            );
+
+            if (seq !== this.requestSeq) {
+                return;
+            }
+
+            this.hasMore = !!payload.has_more;
+            this.candles = (payload.candles || []).map((candle) => ({ ...candle }));
+            this.liveEnabled = payload.instrument?.type === 'symbol';
+            this.instrumentMeta = payload.instrument || this.instrumentMeta || null;
+            this.setDigits(payload.instrument?.digits ?? 2);
+
+            if (['time', 'ticks', 'range'].includes(payload.candle_type)) {
+                this.candleType = payload.candle_type;
+
+                if (this.candleType === 'time') {
+                    this.candleSize = null;
+                } else if (payload.candle_size !== null && payload.candle_size !== undefined) {
+                    this.candleSize = Number(payload.candle_size);
+                }
+            }
+
+            if (payload.instrument?.key) {
+                this.instrumentPicker?.setValue(this.instrument, payload.instrument);
+            }
+
+            this.updateQuoteLines(payload.quote);
+            this.applySeriesData();
+            this.refreshSwingLevels();
+            this.refreshFvgZones();
+            this.refreshBlockZones();
+            this.focusRecent();
+            this.setScrolledBack(false);
+            this.renderLastLegend();
+            if (payload.timeframe) {
+                this.timeframe = payload.timeframe;
+            }
+
+            this.timeframeToken = this.timeframe;
+            this.restorePending = this.restoreViewport();
+            this.setScrolledBack(false);
+
+            if (this.restorePending) {
+                clearTimeout(this.restoreAlignTimer);
+                this.restoreAlignTimer = window.setTimeout(() => {
+                    this.restoreAlignTimer = null;
+                    this.restorePending = false;
+                }, 1500);
+            }
+
+            this.syncToolbar();
+            this.engine?.onTimeframeChange();
+            this.engine?.load(this.instrument);
+            this.startCountdown();
+            this.scheduleLivePoll();
+            // Let the focused range + price-scale width settle, then make sure the quote-card gap is intact.
+            window.requestAnimationFrame(() => {
+                if (seq !== this.requestSeq || this.destroyed) {
+                    return;
+                }
+
+                this.gapTrackingReady = true;
+
+                if (this.restorePending) {
+                    this.alignFollowingGap();
+                }
+
+                this.ensureFollowingGap();
+                this.viewportReady = true;
+                this.maybePrefetchHistory();
+            });
+        } catch (error) {
+            if (error.name === 'AbortError' || seq !== this.requestSeq) {
+                return;
+            }
+
+            this.candles = [];
+            this.hasMore = false;
+            this.hasMoreNewer = false;
+            this.trimmedNewer = false;
+            this.trimmedOlder = false;
+            this.liveEnabled = false;
+            this.applySeriesData();
+            this.refreshSwingLevels();
+            this.refreshFvgZones();
+            this.refreshBlockZones();
+            this.setScrolledBack(false);
+            this.updateQuoteLines(null);
+            this.renderLastLegend();
+            this.timeframe = this.timeframeToken;
+            this.syncToolbar();
+            this.showError(error.message || 'Chart data load nahi ho paya.');
+        } finally {
+            if (seq === this.requestSeq) {
+                this.setLoading(false);
+            }
+        }
+    }
+
+    /**
+     * Blank bars reserved to the right of the latest candle so it never ends up underneath the
+     * floating countdown/spread card and a clear gap stays visible between them.
+     */
+    latestRightBars(barSpacing) {
+        const cardWidth = this.quoteLayer?.pillWidth?.() ?? 0;
+
+        if (!(cardWidth > 0) || !(barSpacing > 0)) {
+            return DEFAULT_RIGHT_BARS;
+        }
+
+        // Round (not ceil) to the nearest bar: keeps the visible gap closest to QUOTE_CARD_GAP
+        // at every zoom level instead of jumping a whole extra bar when zoomed out.
+        return Math.max(1, Math.round((QUOTE_PILL_EDGE + cardWidth + QUOTE_CARD_GAP) / barSpacing));
+    }
+
+    /**
+     * Slots for the initial focus so each candle gets roughly DEFAULT_BAR_SPACING px on any screen width;
+     * a fixed slot count made candles look squished on phones.
+     */
+    defaultFocusSlots(width, len) {
+        if (!(width > 0)) {
+            return Math.min(len, DEFAULT_FOCUS_BARS) + DEFAULT_RIGHT_BARS;
+        }
+
+        return clamp(Math.round(width / DEFAULT_BAR_SPACING), MIN_FOCUS_BARS, DEFAULT_FOCUS_BARS);
+    }
+
+    /**
+     * Visible logical range that lands on the latest candle with the quote-card gap on the right.
+     * `slots` = total logical slots visible; omit it to keep the chart's current zoom / bar spacing.
+     */
+    latestVisibleRange(slots = null) {
+        const len = this.candles.length;
+        const timeScale = this.chart.timeScale();
+        const width = timeScale.width();
+        const options = timeScale.options();
+        const minSpacing = Math.max(1, Number(options.minBarSpacing) || 1.5);
+        const current = timeScale.getVisibleLogicalRange();
+        let totalSlots = slots;
+
+        if (!(totalSlots > 0)) {
+            totalSlots = current && current.to > current.from ? current.to - current.from + 1 : 0;
+        }
+
+        if (!(totalSlots > 0)) {
+            totalSlots = this.defaultFocusSlots(width, len);
+        }
+
+        totalSlots = Math.max(2, totalSlots);
+
+        if (width > 0) {
+            totalSlots = Math.min(totalSlots, Math.max(2, Math.floor(width / minSpacing)));
+        }
+
+        const spacing = width > 0 ? width / Math.max(1, totalSlots - 1) : 0;
+        let rightBars = this.latestRightBars(spacing);
+        let to = len - 1 + rightBars;
+        let from = to - totalSlots + 1;
+
+        if (from < 0) {
+            from = 0;
+
+            if (width > 0) {
+                const actualSpacing = width / Math.max(1, to - from);
+                rightBars = this.latestRightBars(actualSpacing);
+                to = len - 1 + rightBars;
+            }
+        }
+
+        return { from, to };
+    }
+
+    /**
+     * Right-hand space the quote card needs at the current zoom. This uses the same
+     * `width / (to - from)` convention as `latestVisibleRange()`, so the latest candle keeps
+     * the same visible gap after new candles / card width changes.
+     */
+    requiredRightBars(range = null) {
+        const timeScale = this.chart?.timeScale?.();
+        const current = range || timeScale?.getVisibleLogicalRange();
+        const width = timeScale?.width?.() ?? 0;
+        const span = current ? current.to - current.from : 0;
+        const spacing = width > 0 && span > 0 ? width / span : 0;
+
+        return Math.max(0, this.latestRightBars(spacing));
+    }
+
+    /**
+     * Re-anchors the current zoom span to the latest candle with the full quote-card gap while a
+     * restored viewport settles (price-axis width can change after the first frame). Keeps the
+     * span (candles-per-screen) and only moves the range horizontally.
+     */
+    alignFollowingGap() {
+        if (!this.chart || this.candles.length === 0) {
+            return;
+        }
+
+        const timeScale = this.chart.timeScale();
+        const range = timeScale.getVisibleLogicalRange();
+        const width = timeScale.width();
+        const span = range ? range.to - range.from : 0;
+
+        if (!range || !(width > 0) || !(span > 0)) {
+            return;
+        }
+
+        const required = Math.max(0, this.latestRightBars(width / span));
+        const to = this.candles.length - 1 + required;
+        const from = to - span;
+
+        if (Math.abs(range.to - to) > 0.001 || Math.abs(range.from - from) > 0.001) {
+            timeScale.setVisibleLogicalRange({ from, to });
+        }
+
+        this.setScrolledBack(false);
+    }
+
+    /**
+     * Auto mode safety net: if the quote card got wider (spread/timer digits) while the user is
+     * following the latest candle, nudge the visible range right just enough to restore the gap.
+     */
+    ensureFollowingGap() {
+        if (!this.gapTrackingReady || this.destroyed || !this.chart || !this.autoScroll || this.scrolledBack || this.candles.length === 0) {
+            return;
+        }
+
+        const timeScale = this.chart.timeScale();
+        const range = timeScale.getVisibleLogicalRange();
+
+        if (!range) {
+            return;
+        }
+
+        const required = this.requiredRightBars(range);
+        const rightBlank = range.to - (this.candles.length - 1);
+
+        if (rightBlank >= required - 0.001) {
+            return;
+        }
+
+        const span = range.to - range.from;
+        const to = this.candles.length - 1 + required;
+
+        timeScale.setVisibleLogicalRange({ from: to - span, to });
+    }
+
+    focusRecent() {
+        const len = this.candles.length;
+
+        if (len === 0) {
+            return;
+        }
+
+        const width = this.chart.timeScale().width();
+        this.chart.timeScale().setVisibleLogicalRange(this.latestVisibleRange(this.defaultFocusSlots(width, len)));
+    }
+
+    async loadOlder() {
+        if (this.loadingOlder || !this.hasMore || this.candles.length === 0) {
+            return;
+        }
+
+        const seq = this.requestSeq;
+        const oldest = this.candles[0].time;
+        const microReplay = this.isMicroReplayActive();
+        const oldestOpenMs = microReplay && this.candles[0].open_msc !== undefined && this.candles[0].open_msc !== null
+            ? Number(this.candles[0].open_msc)
+            : null;
+        this.loadingOlder = true;
+        this.syncHistoryLoading();
+
+        try {
+            let payload;
+
+            if (this.replayState.active && microReplay) {
+                const cursorMs = Number(this.replayState.cursorMs) || 0;
+
+                payload = await fetchReplay(this.replayUrl, {
+                    instrument: this.instrument,
+                    timeframe: this.timeframe,
+                    limit: HISTORY_LIMIT,
+                    asOf: Math.floor(cursorMs / 1000),
+                    asOfMs: cursorMs,
+                    before: null,
+                    beforeMs: oldestOpenMs,
+                    candleType: this.replayState.mode,
+                    candleSize: this.candleSize,
+                });
+            } else if (this.replayState.active) {
+                payload = await fetchReplay(this.replayUrl, {
+                    instrument: this.instrument,
+                    timeframe: this.timeframe,
+                    limit: HISTORY_LIMIT,
+                    asOf: this.replayState.cursor,
+                    before: oldest,
+                });
+            } else {
+                payload = await fetchCandles(this.dataUrl, {
+                    instrument: this.instrument,
+                    timeframe: this.timeframe,
+                    limit: HISTORY_LIMIT,
+                    before: oldest,
+                    candleType: this.candleType,
+                    candleSize: this.candleSize,
+                });
+            }
+
+            if (seq !== this.requestSeq) {
+                return;
+            }
+
+            const older = (payload.candles || []).filter((candle) => {
+                if (microReplay) {
+                    if (oldestOpenMs !== null && candle.open_msc !== undefined && candle.open_msc !== null) {
+                        return Number(candle.open_msc) < oldestOpenMs;
+                    }
+
+                    return candle.time < this.candles[0].time;
+                }
+
+                return candle.time < this.candles[0].time;
+            });
+
+            if (older.length > 0) {
+                const timeScale = this.chart.timeScale();
+                const range = timeScale.getVisibleLogicalRange();
+                let next = [...older, ...this.candles];
+                const nextRange = range ? { from: range.from + older.length, to: range.to + older.length } : null;
+
+                // Bounded memory: while scrolling deep into history, drop bars far to the right
+                // of the viewport; loadNewer() refills them quickly from the local archive.
+                if (!this.replayState.active && next.length > MAX_LOADED_CANDLES) {
+                    const keepEnd = Math.max(TRIM_TARGET_CANDLES, Math.ceil((nextRange?.to ?? 0) + TRIM_VIEWPORT_BUFFER));
+
+                    if (keepEnd < next.length) {
+                        next = next.slice(0, keepEnd);
+                        this.trimmedNewer = true;
+                        this.hasMoreNewer = true;
+                    }
+                }
+
+                this.candles = next;
+                this.hasMore = !!payload.has_more;
+                this.trimmedOlder = false;
+                this.applySeriesData();
+
+                if (nextRange) {
+                    timeScale.setVisibleLogicalRange(nextRange);
+                }
+
+                this.engine?.onCandlesChanged();
+                this.refreshSwingLevels();
+                this.refreshFvgZones();
+                this.refreshBlockZones();
+            } else {
+                this.hasMore = false;
+            }
+        } catch (error) {
+            if (error.name !== 'AbortError') {
+                this.showError(error.message || 'Older candles load nahi hui.');
+            }
+        } finally {
+            if (seq === this.requestSeq) {
+                this.loadingOlder = false;
+                this.syncHistoryLoading();
+            }
+        }
+    }
+
+    async loadNewer() {
+        if (this.replayState.active || this.loadingNewer || !this.hasMoreNewer || this.candles.length === 0) {
+            return;
+        }
+
+        const seq = this.requestSeq;
+        const newest = this.candles[this.candles.length - 1].time;
+        this.loadingNewer = true;
+        this.syncHistoryLoading();
+
+        try {
+            const payload = await fetchCandles(this.dataUrl, {
+                instrument: this.instrument,
+                timeframe: this.timeframe,
+                limit: HISTORY_LIMIT,
+                after: newest,
+                candleType: this.candleType,
+                candleSize: this.candleSize,
+            });
+
+            if (seq !== this.requestSeq) {
+                return;
+            }
+
+            const newer = (payload.candles || []).filter((candle) => candle.time > this.candles[this.candles.length - 1].time);
+
+            if (newer.length > 0) {
+                const timeScale = this.chart.timeScale();
+                const range = timeScale.getVisibleLogicalRange();
+                let next = [...this.candles, ...newer];
+                let nextRange = range ? { from: range.from, to: range.to } : null;
+
+                if (next.length > MAX_LOADED_CANDLES && nextRange) {
+                    const maxDrop = Math.floor(nextRange.from - TRIM_VIEWPORT_BUFFER);
+
+                    if (maxDrop > 0) {
+                        const drop = Math.min(maxDrop, Math.max(0, next.length - TRIM_TARGET_CANDLES));
+
+                        if (drop > 0) {
+                            next = next.slice(drop);
+                            nextRange = { from: nextRange.from - drop, to: nextRange.to - drop };
+                            this.trimmedOlder = true;
+                            this.hasMore = true;
+                        }
+                    }
+                }
+
+                this.candles = next;
+                this.hasMoreNewer = !!payload.has_more_newer;
+                this.trimmedNewer = this.hasMoreNewer;
+                this.applySeriesData();
+
+                if (nextRange) {
+                    timeScale.setVisibleLogicalRange(nextRange);
+                }
+
+                this.engine?.onCandlesChanged();
+                this.refreshSwingLevels();
+                this.refreshFvgZones();
+                this.refreshBlockZones();
+
+                if (!this.trimmedNewer) {
+                    this.updateCountdown();
+                    this.scheduleLivePoll();
+                }
+            } else {
+                this.hasMoreNewer = false;
+            }
+        } catch (error) {
+            if (error.name !== 'AbortError') {
+                this.showError(error.message || 'Newer candles load nahi hui.');
+            }
+        } finally {
+            if (seq === this.requestSeq) {
+                this.loadingNewer = false;
+                this.syncHistoryLoading();
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- live polling + countdown
+
+    scheduleLivePoll() {
+        if (this.pollTimer) {
+            clearTimeout(this.pollTimer);
+            this.pollTimer = null;
+        }
+
+        if (this.destroyed || !this.liveEnabled || this.replayState?.active) {
+            return;
+        }
+
+        this.pollTimer = setTimeout(() => this.pollLive(), this.liveDelay());
+    }
+
+    async pollLive() {
+        this.pollTimer = null;
+
+        if (this.destroyed || this.polling || !this.liveEnabled || !this.instrument || this.replayState?.active) {
+            return;
+        }
+
+        if (document.visibilityState === 'hidden' || this.trimmedNewer) {
+            this.scheduleLivePoll();
+            return;
+        }
+
+        const seq = this.requestSeq;
+        this.polling = true;
+
+        try {
+            const payload = await fetchCandles(this.liveUrl, {
+                instrument: this.instrument,
+                timeframe: this.timeframe,
+                limit: 2,
+                candleType: this.candleType,
+                candleSize: this.candleSize,
+            });
+
+            if (seq === this.requestSeq && !this.destroyed) {
+                this.mergeLiveCandles(payload);
+            }
+        } catch (error) {
+            // Silent: keep the chart interactive and retry on the next tick.
+        } finally {
+            this.polling = false;
+            this.scheduleLivePoll();
+        }
+    }
+
+    mergeLiveCandles(payload) {
+        if (this.trimmedNewer) {
+            this.updateQuoteLines(payload.quote);
+
+            return;
+        }
+
+        const incoming = payload.candles || [];
+
+        if (incoming.length === 0) {
+            return;
+        }
+
+        const last = this.candles[this.candles.length - 1];
+        const incomingLast = incoming[incoming.length - 1];
+
+        if (last && incomingLast.time === last.time) {
+            // Same running candle → fast in-place update
+            const merged = { ...last, ...incomingLast };
+            this.candles[this.candles.length - 1] = merged;
+            this.candleSeries.update(this.toCandlePoint(merged));
+            this.volumeSeries.update(this.toVolumePoint(merged));
+        } else if (!last || incomingLast.time > last.time) {
+            // New candle started → finalise previous + append the new one.
+            // Auto follow keeps the view pinned to the latest candle; otherwise the visible range stays put.
+            const timeScale = this.chart.timeScale();
+            let range = timeScale.getVisibleLogicalRange();
+            const width = timeScale.width();
+            const previousLength = this.candles.length;
+            // Follow intent comes from the workspace's own state: the live quote card can briefly
+            // change width at the rollover, which must not make the chart think the user scrolled away.
+            const wasFollowing = this.autoScroll && !this.scrolledBack;
+
+            incoming.forEach((candle) => {
+                const index = this.candles.findIndex((existing) => existing.time === candle.time);
+
+                if (index !== -1) {
+                    this.candles[index] = candle;
+                } else {
+                    this.candles.push(candle);
+                }
+            });
+
+            this.candles.sort((a, b) => a.time - b.time);
+            const addedNew = this.candles.length > previousLength;
+
+            if (this.candles.length > MAX_LOADED_CANDLES && range) {
+                const maxDrop = Math.floor(range.from - TRIM_VIEWPORT_BUFFER);
+
+                if (maxDrop > 0) {
+                    const drop = Math.min(maxDrop, this.candles.length - TRIM_TARGET_CANDLES);
+
+                    if (drop > 0) {
+                        this.candles = this.candles.slice(drop);
+                        range = { from: range.from - drop, to: range.to - drop };
+                        this.trimmedOlder = true;
+                        this.hasMore = true;
+                    }
+                }
+            }
+
+            this.applySeriesData();
+
+            if (range) {
+                if (wasFollowing && addedNew) {
+                    const span = range.to - range.from;
+                    const spacing = width > 0 && span > 0 ? width / span : 0;
+                    const rightBlank = Math.max(0, this.latestRightBars(spacing));
+                    const to = this.candles.length - 1 + rightBlank;
+
+                    timeScale.setVisibleLogicalRange({ from: to - span, to });
+                } else {
+                    timeScale.setVisibleLogicalRange(range);
+                }
+            }
+
+            // The logical range itself may not change (auto follow off) — re-evaluate whether the latest candle is still visible.
+            this.setScrolledBack(!this.isAtRightEdge(timeScale.getVisibleLogicalRange()));
+        } else {
+            // Only older buckets changed → replace data silently
+            let touched = false;
+
+            incoming.forEach((candle) => {
+                const index = this.candles.findIndex((existing) => existing.time === candle.time);
+
+                if (index !== -1 && index < this.candles.length - 1) {
+                    this.candles[index] = candle;
+                    touched = true;
+                }
+            });
+
+            if (touched) {
+                this.applySeriesData();
+            }
+        }
+
+        this.updateQuoteLines(payload.quote);
+        this.ensureFollowingGap();
+
+        if (!this.hoverCandle) {
+            this.renderLastLegend();
+        }
+
+        this.refreshSwingLevels();
+        this.refreshFvgZones();
+        this.refreshBlockZones();
+        this.engine?.onCandlesChanged();
+    }
+
+    /**
+     * Candle-close countdown — painted by QuoteLayer as a pill attached to the live ASK/BID
+     * lines, so it moves up/down with price and always answers "candle kab close hogi?".
+     * Time candles show time-left, tick bars show remaining ticks and range bars show the
+     * remaining price distance to the next bar.
+     */
+    startCountdown() {
+        if (this.countdownTimer) {
+            clearInterval(this.countdownTimer);
+            this.countdownTimer = null;
+        }
+
+        this.countdown = null;
+
+        if (!this.liveEnabled || this.replayState?.active) {
+            this.quoteLayer?.redraw();
+
+            return;
+        }
+
+        this.updateCountdown();
+        this.countdownTimer = setInterval(() => this.updateCountdown(), COUNTDOWN_TICK_MS);
+    }
+
+    updateCountdown() {
+        if (!this.liveEnabled || this.replayState?.active) {
+            return;
+        }
+
+        if (this.trimmedNewer) {
+            this.countdown = null;
+            this.quoteLayer?.redraw();
+
+            return;
+        }
+
+        const last = this.candles[this.candles.length - 1];
+
+        if (!last) {
+            this.countdown = null;
+            this.quoteLayer?.redraw();
+
+            return;
+        }
+
+        if (this.candleType === 'ticks') {
+            const total = Math.max(1, Math.round(Number(this.candleSize) || Number(this.config.candle_types?.ticks?.default) || 100));
+            const filled = Math.max(0, Number(last.volume) || 0);
+            const remaining = Math.max(0, total - filled);
+            this.countdown = { mode: 'ticks', remaining, total };
+            this.quoteLayer?.redraw();
+            this.ensureFollowingGap();
+
+            return;
+        }
+
+        if (this.candleType === 'range') {
+            const total = Math.max(0, Number(this.candleSize) || 0);
+            const span = Math.max(0, Number(last.high) - Number(last.low));
+            const remaining = Math.max(0, total - span);
+            this.countdown = { mode: 'range', remaining, total, digits: Number(this.digits) || 2 };
+            this.quoteLayer?.redraw();
+            this.ensureFollowingGap();
+
+            return;
+        }
+
+        const closeAt = this.timeframeCloseAt(last.time);
+        const candleSeconds = Math.max(1, closeAt - last.time);
+        const remaining = closeAt - Date.now() / 1000;
+
+        if (remaining <= 0) {
+            this.countdown = { seconds: 0, total: candleSeconds };
+            this.quoteLayer?.redraw();
+            this.ensureFollowingGap();
+
+            if (!this.polling && Date.now() - this.lastZeroPollAt > 3000) {
+                this.lastZeroPollAt = Date.now();
+                this.pollTimer && clearTimeout(this.pollTimer);
+                this.pollLive();
+            }
+
+            return;
+        }
+
+        this.countdown = { seconds: Math.ceil(remaining), total: candleSeconds };
+        this.quoteLayer?.redraw();
+        this.ensureFollowingGap();
+    }
+
+    stopLiveTimers() {
+        if (this.pollTimer) {
+            clearTimeout(this.pollTimer);
+            this.pollTimer = null;
+        }
+
+        if (this.countdownTimer) {
+            clearInterval(this.countdownTimer);
+            this.countdownTimer = null;
+        }
+
+        this.countdown = null;
+    }
+
+    // ---------------------------------------------------------------- series data
+
+    toCandlePoint(candle) {
+        return { time: candle.time, open: candle.open, high: candle.high, low: candle.low, close: candle.close };
+    }
+
+    toVolumePoint(candle) {
+        const colors = this.candleColors();
+
+        return {
+            time: candle.time,
+            value: candle.volume ?? 0,
+            color: candle.close >= candle.open ? colors.volumeUp : colors.volumeDown,
+        };
+    }
+
+    volumeData() {
+        return this.candles.map((candle) => this.toVolumePoint(candle));
+    }
+
+    applySeriesData() {
+        this.candleSeries.setData(this.candles.map((candle) => this.toCandlePoint(candle)));
+        this.volumeSeries.setData(this.volumeData());
+        window.requestAnimationFrame(() => this.updateTimezonePosition());
+    }
+
+    // ---------------------------------------------------------------- quote, price lines, legend
+
+    /**
+     * Live ASK / BID dotted lines across the chart (green ask, red bid) with matching axis tags.
+     * Lines are updated in place (applyOptions) so they glide with every quote instead of flickering,
+     * and the series' own grey last-price line is hidden while they are on to keep the chart clean.
+     */
+    updateQuoteLines(quote) {
+        const bid = Number(quote?.bid);
+        const ask = Number(quote?.ask);
+        const hasQuote = Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0;
+
+        this.quotePrices = hasQuote ? { bid, ask } : null;
+        this.applyQuoteVisibility();
+    }
+
+    applyQuoteVisibility() {
+        const prices = this.quotePrices;
+        const showAsk = this.canvasSettings.showAsk !== false;
+        const showBid = this.canvasSettings.showBid !== false;
+
+        if (prices) {
+            if (showAsk) {
+                this.askLine = this.syncQuoteLine(this.askLine, prices.ask, QUOTE_ASK_COLOR);
+            } else if (this.askLine) {
+                this.candleSeries.removePriceLine(this.askLine);
+                this.askLine = null;
+            }
+
+            if (showBid) {
+                this.bidLine = this.syncQuoteLine(this.bidLine, prices.bid, QUOTE_BID_COLOR);
+            } else if (this.bidLine) {
+                this.candleSeries.removePriceLine(this.bidLine);
+                this.bidLine = null;
+            }
+
+            this.setSeriesPriceLine(false);
+        } else {
+            if (this.bidLine) {
+                this.candleSeries.removePriceLine(this.bidLine);
+                this.bidLine = null;
+            }
+
+            if (this.askLine) {
+                this.candleSeries.removePriceLine(this.askLine);
+                this.askLine = null;
+            }
+
+            this.setSeriesPriceLine(true);
+        }
+
+        this.quoteLayer?.redraw();
+
+        window.requestAnimationFrame(() => {
+            if (!this.destroyed && this.viewportReady && this.autoScroll && !this.scrolledBack) {
+                this.ensureFollowingGap?.();
+            }
+        });
+    }
+
+    /**
+     * Native price line = coloured axis tag only (just the price, no ASK/BID words). The visible
+     * red/green dotted lines across the chart are painted by QuoteLayer, which keeps them
+     * separated when the spread is narrower than a pixel.
+     */
+    quoteLineOptions(price, color) {
+        return {
+            price,
+            color,
+            lineWidth: QUOTE_LINE_WIDTH,
+            lineStyle: LineStyle.Dotted,
+            lineVisible: false,
+            axisLabelVisible: true,
+            axisLabelColor: color,
+            axisLabelTextColor: '#ffffff',
+            title: '',
+        };
+    }
+
+    syncQuoteLine(line, price, color) {
+        if (!line) {
+            return this.candleSeries.createPriceLine(this.quoteLineOptions(price, color));
+        }
+
+        const current = typeof line.options === 'function' ? Number(line.options().price) : NaN;
+
+        if (!Number.isFinite(current) || Math.abs(current - price) > 1e-12) {
+            if (typeof line.applyOptions === 'function') {
+                line.applyOptions({ price });
+            } else {
+                this.candleSeries.removePriceLine(line);
+
+                return this.candleSeries.createPriceLine(this.quoteLineOptions(price, color));
+            }
+        }
+
+        return line;
+    }
+
+    setSeriesPriceLine(visible) {
+        if (this.seriesPriceLineVisible === visible) {
+            return;
+        }
+
+        this.seriesPriceLineVisible = visible;
+        // Hide both the series' grey price line and its last-value axis tag while ASK/BID tags own the axis,
+        // so the scale shows exactly two price labels (green ask + red bid).
+        this.candleSeries.applyOptions({ priceLineVisible: visible, lastValueVisible: visible });
+    }
+
+    /**
+     * Drawing price labels (position entry/target/stop, horizontal lines) rendered as native
+     * price-axis tags — same look as the ASK/BID markers — so nothing sits on top of the candles.
+     * The engine calls this on every paint frame; actual price line updates are deferred to rAF
+     * unless the caller explicitly asks for an immediate sync (e.g. clearing a temporary range).
+     */
+    queueDrawingAxisLabels(labels, immediate = false) {
+        this.pendingAxisLabels = labels;
+
+        if (immediate) {
+            this.applyDrawingAxisLabels(labels);
+
+            return;
+        }
+
+        if (this.axisLabelFrame !== null) {
+            return;
+        }
+
+        this.axisLabelFrame = window.requestAnimationFrame(() => {
+            this.axisLabelFrame = null;
+            this.applyDrawingAxisLabels(this.pendingAxisLabels || []);
+        });
+    }
+
+    applyDrawingAxisLabels(labels) {
+        if (this.destroyed || !this.candleSeries) {
+            return;
+        }
+
+        const signature = labels.map((label) => `${label.price}:${label.color}`).join('|');
+
+        if (signature === this.drawingAxisSignature) {
+            return;
+        }
+
+        this.drawingAxisSignature = signature;
+        this.drawingAxisLines.forEach((line) => this.candleSeries.removePriceLine(line));
+        this.drawingAxisLines = labels.map((label) =>
+            this.candleSeries.createPriceLine({
+                price: label.price,
+                color: label.color,
+                lineWidth: 1,
+                lineStyle: LineStyle.Solid,
+                lineVisible: false,
+                axisLabelVisible: true,
+                title: '',
+                axisLabelColor: label.color,
+                axisLabelTextColor: '#ffffff',
+            })
+        );
+    }
+
+    renderLastLegend() {
+        this.renderLegend(this.candles[this.candles.length - 1] || null);
+    }
+
+    renderLegend(candle) {
+        if (!this.legendEl) {
+            return;
+        }
+
+        if (!candle) {
+            this.legendEl.innerHTML = '<span>—</span>';
+
+            return;
+        }
+
+        const d = this.digits;
+        const f = (value) => Number(value).toFixed(d);
+        const index = this.candles.findIndex((item) => item.time === candle.time);
+        const prev = index > 0 ? this.candles[index - 1] : null;
+        const base = prev ? prev.close : candle.open;
+        const change = candle.close - base;
+        const pct = base !== 0 ? (change / base) * 100 : 0;
+        const tone = change >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400';
+        const sign = change >= 0 ? '+' : '';
+        const sep = '<span class="chart-legend-sep text-slate-300 dark:text-slate-600" aria-hidden="true">·</span>';
+        const pair = (label, valueHtml) => `<span class="chart-legend-pair">${label} ${valueHtml}</span>`;
+
+        const parts = [
+            pair('O', `<b class="text-slate-700 dark:text-slate-200 tabular-nums">${f(candle.open)}</b>`),
+            sep,
+            pair('H', `<b class="text-slate-700 dark:text-slate-200 tabular-nums">${f(candle.high)}</b>`),
+            sep,
+            pair('L', `<b class="text-slate-700 dark:text-slate-200 tabular-nums">${f(candle.low)}</b>`),
+            sep,
+            pair('C', `<b class="${tone} tabular-nums">${f(candle.close)}</b>`),
+            sep,
+            `<span class="chart-legend-change ${tone} tabular-nums">${sign}${f(change)} (${sign}${pct.toFixed(2)}%)</span>`,
+        ];
+
+        this.legendEl.innerHTML = parts.join('');
+    }
+
+    applyTheme() {
+        const p = palette(isDark());
+
+        this.chart.applyOptions({
+            layout: { textColor: p.text },
+            grid: { vertLines: { color: p.grid }, horzLines: { color: p.grid } },
+            rightPriceScale: { borderColor: p.border },
+            timeScale: { borderColor: p.border },
+            crosshair: {
+                vertLine: { color: p.crosshair },
+                horzLine: { color: p.crosshair },
+            },
+        });
+        this.applyCandleColors();
+        this.engine?.redraw();
+    }
+
+    // ---------------------------------------------------------------- drawings (Step 9)
+
+    /**
+     * Horizontal strip of the pane hidden behind the floating tools dock (CSS px from the pane's left edge).
+     */
+    paneInsetLeft() {
+        if (!this.drawDockEl || !this.canvasEl) {
+            return 0;
+        }
+
+        const dock = this.drawDockEl.getBoundingClientRect();
+        const canvas = this.canvasEl.getBoundingClientRect();
+
+        if (dock.width <= 0 || dock.height <= 0) {
+            return 0;
+        }
+
+        return Math.max(0, Math.round(dock.right - canvas.left + 8));
+    }
+
+    initDrawingEngine() {
+        this.engine = new DrawingEngine({
+            canvasEl: this.canvasEl,
+            chart: this.chart,
+            series: this.candleSeries,
+            editorEl: this.textEditorEl,
+            getCandles: () => this.candles,
+            getDigits: () => this.digits,
+            getPaneInsetLeft: () => this.paneInsetLeft(),
+            setAxisLabels: (labels, immediate) => this.queueDrawingAxisLabels(labels, immediate),
+            isDark: () => isDark(),
+            getTimeframe: () => this.timeframeToken,
+            getTimeframeMinutes: () => this.timeframeMinutes(),
+            getFallbackStep: () => this.timeframeMinutes() * 60,
+            apiUrl: this.drawingsUrl,
+            notify: (message) => this.showDrawToast(message),
+            onChange: (state) => this.syncDrawingToolbar(state),
+            setChartInteraction: (enabled) => this.setChartInteraction(enabled),
+            onRangeModeChange: (active, pinned) => this.syncRangeMode(active, pinned),
+            openProperties: () => this.openDrawingProperties(),
+            openCanvasSettings: (point) => this.openCanvasSettings(point),
+            setQuickEditAnchor: (rect) => this.positionQuickEdit(rect),
+        });
+    }
+
+    initReplay() {
+        if (!this.isFeatureAllowed('replay')) {
+            if (this.replayToggleBtn) {
+                this.replayToggleBtn.style.display = 'none';
+                this.replayToggleBtn.setAttribute('aria-hidden', 'true');
+            }
+
+            return;
+        }
+
+        this.replayToggleBtn?.addEventListener('click', () => this.openReplayPopup());
+        this.replayStartBtn?.addEventListener('click', () => this.startReplayFromInput());
+        this.replayAtInput?.addEventListener('input', () => {
+            this.hideReplayError();
+            this.queueReplayAvailabilityCheck();
+        });
+        this.replayAtInput?.addEventListener('change', () => {
+            this.hideReplayError();
+            this.queueReplayAvailabilityCheck(0);
+        });
+        this.replayMsInput?.addEventListener('input', () => {
+            this.hideReplayError();
+            this.queueReplayAvailabilityCheck();
+        });
+        this.replayMsInput?.addEventListener('change', () => {
+            this.hideReplayError();
+            this.queueReplayAvailabilityCheck(0);
+        });
+        this.replayUseNearestBtn?.addEventListener('click', () => this.useNearestReplayTime());
+        this.replayPlayBtn?.addEventListener('click', () => this.toggleReplayPlayback());
+        this.replayStepBtn?.addEventListener('click', () => {
+            this.pauseReplay();
+            this.stepReplay();
+        });
+        this.replaySpeedSelect?.addEventListener('change', () => {
+            this.replayState.speed = this.normalizeReplaySpeed(this.replaySpeedSelect.value);
+
+            if (this.replayState.playing) {
+                this.scheduleReplayTick();
+            }
+
+            this.updateReplayCountdown();
+        });
+        this.replayExitBtn?.addEventListener('click', () => this.exitReplay());
+        this.replayQuickBtns.forEach((button) => {
+            button.addEventListener('click', () => this.applyReplayQuick(button.dataset.chartReplayQuick));
+        });
+        this.replayDragHandle?.addEventListener('pointerdown', (event) => this.startReplayWidgetDrag(event));
+        this.replayDragHandle?.addEventListener('dblclick', (event) => {
+            if (event.target.closest?.('button, select, input, a')) {
+                return;
+            }
+
+            this.resetReplayWidgetLayout(true);
+        });
+        this.replayResizeHandle?.addEventListener('pointerdown', (event) => this.startReplayWidgetResize(event));
+
+        if (typeof ResizeObserver !== 'undefined' && this.replayBarEl?.parentElement) {
+            this.replayWidgetResizeObserver = new ResizeObserver(() => this.handleReplayWidgetContainerResize());
+            this.replayWidgetResizeObserver.observe(this.replayBarEl.parentElement);
+        }
+
+        this.restoreReplayWidgetLayout();
+        this.onReplayPopupClosed = (event) => {
+            if (event.detail === REPLAY_POPUP) {
+                this.replayToggleBtn?.setAttribute('aria-expanded', 'false');
+            }
+        };
+        window.addEventListener('popup-closed', this.onReplayPopupClosed);
+        this.replayState.speed = this.normalizeReplaySpeed(this.replaySpeedSelect?.value);
+        this.syncReplayUi();
+    }
+
+    normalizeReplaySpeed(value) {
+        const speed = Number(value);
+
+        return Math.min(2, Math.max(0.25, Number.isFinite(speed) && speed > 0 ? speed : 1));
+    }
+
+    formatReplayUtc(epochSeconds) {
+        const date = new Date(Number(epochSeconds) * 1000);
+        const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+        if (Number.isNaN(date.getTime())) {
+            return '—';
+        }
+
+        return `${pad2(date.getUTCDate())} ${months[date.getUTCMonth()]} ${date.getUTCFullYear()} ${pad2(date.getUTCHours())}:${pad2(date.getUTCMinutes())} UTC`;
+    }
+
+    formatReplayUtcMs(epochMs) {
+        const date = new Date(Number(epochMs));
+        const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+        if (Number.isNaN(date.getTime())) {
+            return '—';
+        }
+
+        const millis = String(date.getUTCMilliseconds()).padStart(3, '0');
+
+        return `${pad2(date.getUTCDate())} ${months[date.getUTCMonth()]} ${date.getUTCFullYear()} ${pad2(date.getUTCHours())}:${pad2(date.getUTCMinutes())}:${pad2(date.getUTCSeconds())}.${millis} UTC`;
+    }
+
+    formatReplayUtcMsCompact(epochMs) {
+        const date = new Date(Number(epochMs));
+        const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+        if (Number.isNaN(date.getTime())) {
+            return '—';
+        }
+
+        const millis = String(date.getUTCMilliseconds()).padStart(3, '0');
+
+        return `${pad2(date.getUTCDate())} ${months[date.getUTCMonth()]} ${pad2(date.getUTCHours())}:${pad2(date.getUTCMinutes())}:${pad2(date.getUTCSeconds())}.${millis}`;
+    }
+
+    formatReplayClockSecMs(epochMs) {
+        const date = new Date(Number(epochMs));
+
+        if (Number.isNaN(date.getTime())) {
+            return '—';
+        }
+
+        const millis = String(date.getUTCMilliseconds()).padStart(3, '0');
+
+        return `${pad2(date.getUTCSeconds())}.${millis}`;
+    }
+
+    isMicroReplayMode() {
+        return this.candleType === 'ticks' || this.candleType === 'range';
+    }
+
+    isMicroReplayActive() {
+        return this.replayState.active && ['ticks', 'range'].includes(this.replayState.mode);
+    }
+
+    replayTypeLabel(mode = this.replayState.mode || this.candleType) {
+        if (mode === 'ticks') {
+            return 'Ticks';
+        }
+
+        if (mode === 'range') {
+            return 'Range';
+        }
+
+        return 'Time';
+    }
+
+    formatReplayPayloadTime(payload, value, msValue = null) {
+        if (payload?.unit === 'ms') {
+            return this.formatReplayUtcMs(msValue ?? value);
+        }
+
+        return this.formatReplayUtc(value);
+    }
+
+    formatReplayDuration(seconds) {
+        const total = Math.max(0, Math.ceil(Number(seconds) || 0));
+        const hours = Math.floor(total / 3600);
+        const minutes = Math.floor((total % 3600) / 60);
+        const secs = total % 60;
+
+        if (hours > 0) {
+            return `${hours}h ${pad2(minutes)}m`;
+        }
+
+        return `${pad2(minutes)}:${pad2(secs)}`;
+    }
+
+    datetimeLocalFromEpoch(epochSeconds, withSeconds = false) {
+        const iso = new Date(Number(epochSeconds) * 1000).toISOString();
+
+        return withSeconds ? iso.slice(0, 19) : iso.slice(0, 16);
+    }
+
+    datetimeLocalFromMs(epochMs) {
+        return new Date(Number(epochMs)).toISOString().slice(0, 19);
+    }
+
+    epochFromReplayInput(value) {
+        const raw = String(value || '').trim();
+
+        if (!raw) {
+            return null;
+        }
+
+        const normalized = raw.length === 16 ? `${raw}:00Z` : `${raw}Z`;
+        const parsed = Date.parse(normalized);
+
+        if (!Number.isFinite(parsed)) {
+            return null;
+        }
+
+        return Math.floor(parsed / 1000);
+    }
+
+    setReplayInputFromMs(epochMs, micro = this.isMicroReplayMode()) {
+        const ms = Math.max(0, Math.floor(Number(epochMs) || 0));
+
+        if (this.replayAtInput) {
+            this.replayAtInput.value = micro
+                ? this.datetimeLocalFromMs(ms)
+                : this.datetimeLocalFromEpoch(Math.floor(ms / 1000));
+        }
+
+        if (this.replayMsInput) {
+            this.replayMsInput.value = micro ? String(ms % 1000) : '0';
+        }
+    }
+
+    replayInputMs() {
+        const baseSeconds = this.epochFromReplayInput(this.replayAtInput?.value);
+
+        if (baseSeconds === null) {
+            return null;
+        }
+
+        if (!this.isMicroReplayMode()) {
+            return baseSeconds * 1000;
+        }
+
+        const ms = Math.min(999, Math.max(0, Math.round(Number(this.replayMsInput?.value) || 0)));
+
+        return baseSeconds * 1000 + ms;
+    }
+
+    syncReplayInputPrecision() {
+        const micro = this.isMicroReplayMode();
+
+        if (this.replayMsWrapEl) {
+            this.replayMsWrapEl.hidden = !micro;
+        }
+
+        if (this.replayAtInput) {
+            this.replayAtInput.step = micro ? '1' : '60';
+
+            const value = this.replayAtInput.value;
+
+            if (value) {
+                if (micro && value.length === 16) {
+                    this.replayAtInput.value = `${value}:00`;
+                } else if (!micro && value.length > 16) {
+                    this.replayAtInput.value = value.slice(0, 16);
+                }
+            }
+        }
+
+        if (this.replayMsInput && !micro) {
+            this.replayMsInput.value = '0';
+        }
+    }
+
+    async loadReplayAvailability(atValue) {
+        if (!this.instrument || !this.replayAvailabilityUrl) {
+            return null;
+        }
+
+        const micro = this.isMicroReplayMode();
+        const value = Math.floor(Number(atValue));
+        const payload = await fetchReplayAvailability(
+            this.replayAvailabilityUrl,
+            this.instrument,
+            micro ? Math.floor(value / 1000) : value,
+            {
+                atMs: micro ? value : null,
+                candleType: micro ? this.candleType : 'time',
+                candleSize: micro ? this.candleSize : null,
+            },
+        );
+
+        if (payload?.instrument?.key && payload.instrument.key !== this.instrument) {
+            return null;
+        }
+
+        this.replayAvailability = payload;
+
+        return payload;
+    }
+
+    nearestReplayCandidate(payload) {
+        if (!payload) {
+            return null;
+        }
+
+        const ms = payload.unit === 'ms';
+        const at = Number(ms ? payload.at_ms : payload.at);
+        const values = ms
+            ? [payload.nearest_before_ms, payload.nearest_after_ms]
+            : [payload.nearest_before, payload.nearest_after];
+        const candidates = values
+            .filter((value) => value !== null && value !== undefined && Number.isFinite(Number(value)));
+
+        if (candidates.length === 0) {
+            return null;
+        }
+
+        return candidates.reduce((best, value) => (
+            Math.abs(Number(value) - at) < Math.abs(Number(best) - at) ? value : best
+        ), candidates[0]);
+    }
+
+    replayMissingDataMessage(payload) {
+        const ms = payload?.unit === 'ms';
+        const before = ms ? payload?.nearest_before_ms : payload?.nearest_before;
+        const after = ms ? payload?.nearest_after_ms : payload?.nearest_after;
+        const parts = [];
+
+        if (before !== null && before !== undefined) {
+            parts.push(`before ${ms ? this.formatReplayUtcMs(before) : this.formatReplayUtc(before)}`);
+        }
+
+        if (after !== null && after !== undefined) {
+            parts.push(`after ${ms ? this.formatReplayUtcMs(after) : this.formatReplayUtc(after)}`);
+        }
+
+        let message = ms
+            ? 'Selected time par tick data nahi hai.'
+            : 'Selected time par candle data nahi hai.';
+
+        if (parts.length > 0) {
+            message += ` Nearest available: ${parts.join(' · ')}.`;
+        }
+
+        if (this.nearestReplayCandidate(payload) !== null) {
+            message += ' "Use nearest" se valid time select karo.';
+        }
+
+        return message;
+    }
+
+    isReplayPopupOpen() {
+        return !!window.Alpine?.store?.('popup')?.isOpen?.(REPLAY_POPUP);
+    }
+
+    syncReplayTypeNote() {
+        this.syncReplayInputPrecision();
+
+        if (!this.replayTypeNoteEl) {
+            return;
+        }
+
+        const micro = this.isMicroReplayMode();
+        let note = '';
+        let info = false;
+
+        if (micro) {
+            const label = this.candleType === 'ticks' ? 'Ticks' : 'Range';
+            note = `${label} replay · milliseconds precision — Step next ${label.toLowerCase()} bar reveal karta hai.`;
+            info = true;
+        } else if (this.isSecondsTimeframe()) {
+            note = 'Seconds timeframe par replay nahi chalta — Start karte hi chart 1m par switch ho jayega.';
+        }
+
+        if (note) {
+            this.replayTypeNoteEl.textContent = note;
+            this.replayTypeNoteEl.className = `chart-replay-note${info ? ' is-info' : ''}`;
+            this.replayTypeNoteEl.hidden = false;
+        } else {
+            this.replayTypeNoteEl.textContent = '';
+            this.replayTypeNoteEl.hidden = true;
+        }
+    }
+
+    queueReplayAvailabilityCheck(delay = 150) {
+        clearTimeout(this.replayAvailabilityTimer);
+        this.replayAvailabilityTimer = window.setTimeout(() => {
+            this.replayAvailabilityTimer = null;
+            this.checkReplayAvailability();
+        }, delay);
+    }
+
+    renderReplayAvailabilityState(state, text) {
+        if (!this.replayAvailabilityEl) {
+            return;
+        }
+
+        this.replayAvailabilityEl.hidden = false;
+        this.replayAvailabilityEl.className = `chart-replay-availability ${state}`;
+        this.replayAvailabilityEl.textContent = text;
+
+        if (this.replayUseNearestBtn) {
+            this.replayUseNearestBtn.hidden = true;
+            this.replayUseNearestBtn.disabled = true;
+        }
+
+        if (this.replayStartBtn) {
+            this.replayStartBtn.disabled = true;
+        }
+    }
+
+    renderReplayAvailability(payload) {
+        if (!payload || !this.replayAvailabilityEl) {
+            return;
+        }
+
+        const ms = payload.unit === 'ms';
+        const min = ms ? payload.min_ms : payload.min;
+        const max = ms ? payload.max_ms : payload.max;
+        const at = ms ? payload.at_ms : payload.at;
+        const format = (value) => (ms ? this.formatReplayUtcMs(value) : this.formatReplayUtc(value));
+
+        if (min === null || min === undefined || max === null || max === undefined) {
+            this.renderReplayAvailabilityState('is-outside', 'Is instrument ka replay history data available nahi hai.');
+
+            return;
+        }
+
+        if (!payload.in_bounds) {
+            this.renderReplayAvailabilityState('is-outside', `Selected time available range (${format(min)} → ${format(max)}) ke bahar hai.`);
+
+            return;
+        }
+
+        if (payload.available) {
+            this.replayAvailabilityEl.hidden = false;
+            this.replayAvailabilityEl.className = 'chart-replay-availability is-available';
+            this.replayAvailabilityEl.textContent = ms
+                ? `✓ Tick data available · ${format(at)}`
+                : `✓ Data available · ${format(at)}`;
+
+            if (this.replayUseNearestBtn) {
+                this.replayUseNearestBtn.hidden = true;
+                this.replayUseNearestBtn.disabled = true;
+            }
+
+            if (this.replayStartBtn) {
+                this.replayStartBtn.disabled = false;
+            }
+
+            return;
+        }
+
+        const before = ms ? payload.nearest_before_ms : payload.nearest_before;
+        const after = ms ? payload.nearest_after_ms : payload.nearest_after;
+        const parts = [];
+
+        if (before !== null && before !== undefined) {
+            parts.push(`before ${format(before)}`);
+        }
+
+        if (after !== null && after !== undefined) {
+            parts.push(`after ${format(after)}`);
+        }
+
+        let text = ms
+            ? 'Selected time par tick data nahi hai.'
+            : 'Selected time par candle data nahi hai.';
+
+        if (parts.length > 0) {
+            text += ` Nearest available: ${parts.join(' · ')}.`;
+        }
+
+        this.renderReplayAvailabilityState('is-missing', text);
+        const nearest = this.nearestReplayCandidate(payload);
+
+        if (this.replayUseNearestBtn) {
+            this.replayUseNearestBtn.hidden = nearest === null;
+            this.replayUseNearestBtn.disabled = nearest === null;
+        }
+    }
+
+    async checkReplayAvailability() {
+        const pickedMs = this.replayInputMs();
+
+        if (pickedMs === null) {
+            this.replayAvailability = null;
+            this.renderReplayAvailabilityState('is-missing', 'Valid date aur time select karo.');
+
+            return null;
+        }
+
+        if (!this.instrument) {
+            this.replayAvailability = null;
+            this.renderReplayAvailabilityState('is-outside', 'Pehle instrument select karo.');
+
+            return null;
+        }
+
+        const seq = ++this.replayAvailabilitySeq;
+        const micro = this.isMicroReplayMode();
+        const atValue = micro ? pickedMs : Math.floor(pickedMs / 1000);
+
+        try {
+            const payload = await this.loadReplayAvailability(atValue);
+
+            if (seq !== this.replayAvailabilitySeq) {
+                return null;
+            }
+
+            if (this.isReplayPopupOpen()) {
+                this.renderReplayAvailability(payload);
+            }
+
+            return payload;
+        } catch (error) {
+            if (seq === this.replayAvailabilitySeq) {
+                this.replayAvailability = null;
+
+                if (this.replayAvailabilityEl) {
+                    this.replayAvailabilityEl.hidden = true;
+                }
+
+                if (this.replayUseNearestBtn) {
+                    this.replayUseNearestBtn.hidden = true;
+                }
+
+                if (this.replayStartBtn) {
+                    this.replayStartBtn.disabled = false;
+                }
+            }
+
+            return null;
+        }
+    }
+
+    useNearestReplayTime() {
+        const payload = this.replayAvailability;
+        const candidate = this.nearestReplayCandidate(payload);
+
+        if (candidate === null || !this.replayAtInput) {
+            return;
+        }
+
+        if (payload?.unit === 'ms') {
+            this.setReplayInputFromMs(candidate, true);
+        } else {
+            this.replayAtInput.value = this.datetimeLocalFromEpoch(candidate);
+            if (this.replayMsInput) {
+                this.replayMsInput.value = '0';
+            }
+        }
+
+        this.hideReplayError();
+        this.checkReplayAvailability();
+    }
+
+    showReplayError(message) {
+        if (!this.replayErrorEl) {
+            return;
+        }
+
+        this.replayErrorEl.textContent = message;
+        this.replayErrorEl.classList.remove('hidden');
+    }
+
+    hideReplayError() {
+        if (this.replayErrorEl) {
+            this.replayErrorEl.textContent = '';
+            this.replayErrorEl.classList.add('hidden');
+        }
+    }
+
+    openReplayPopup() {
+        if (!this.isFeatureAllowed('replay')) {
+            return;
+        }
+
+        const store = window.Alpine?.store?.('popup');
+
+        if (!store) {
+            return;
+        }
+
+        if (store.isOpen?.(REPLAY_POPUP)) {
+            store.close(REPLAY_POPUP);
+
+            return;
+        }
+
+        this.hideReplayError();
+        this.syncReplayTypeNote();
+        this.replayToggleBtn?.setAttribute('aria-expanded', 'true');
+        store.open(REPLAY_POPUP);
+
+        const seq = this.requestSeq;
+
+        this.loadReplayBounds()
+            .then((bounds) => {
+                if (!bounds || seq !== this.requestSeq || !this.replayAtInput) {
+                    return;
+                }
+
+                if (!this.replayAtInput.value) {
+                    let base = this.defaultReplayStartValue(bounds);
+
+                    if (this.replayState.active) {
+                        base = this.isMicroReplayActive()
+                            ? this.replayState.cursorMs
+                            : (this.replayState.cursor ? this.replayState.cursor - REPLAY_BASE_STEP_SECONDS : base);
+                    }
+
+                    if (base !== null && base !== undefined) {
+                        if (bounds.unit === 'ms') {
+                            this.setReplayInputFromMs(base, true);
+                        } else {
+                            this.replayAtInput.value = this.datetimeLocalFromEpoch(base);
+                            if (this.replayMsInput) {
+                                this.replayMsInput.value = '0';
+                            }
+                        }
+                    }
+                }
+
+                this.queueReplayAvailabilityCheck(0);
+            })
+            .catch(() => this.showReplayError('History range load nahi hua.'));
+    }
+
+    loadReplayBounds(force = false) {
+        const micro = this.isMicroReplayMode();
+        const existing = this.replayState.bounds;
+
+        if (!force && existing && existing.instrument?.key === this.instrument && ((existing.unit === 'ms') === micro)) {
+            return Promise.resolve(existing);
+        }
+
+        if (!this.instrument) {
+            return Promise.resolve(null);
+        }
+
+        if (this.replayState.boundsLoading) {
+            return this.replayState.boundsLoading;
+        }
+
+        const instrument = this.instrument;
+        const requestMode = micro;
+        const request = fetchReplayBounds(this.replayBoundsUrl, instrument, {
+            candleType: micro ? this.candleType : 'time',
+            candleSize: micro ? this.candleSize : null,
+        })
+            .then((payload) => {
+                if (instrument !== this.instrument || requestMode !== this.isMicroReplayMode()) {
+                    return null;
+                }
+
+                this.replayState.bounds = payload;
+                this.populateReplayBounds(payload);
+
+                return payload;
+            })
+            .finally(() => {
+                this.replayState.boundsLoading = null;
+            });
+
+        this.replayState.boundsLoading = request;
+
+        return request;
+    }
+
+    populateReplayBounds(bounds) {
+        if (bounds.unit === 'ms') {
+            if (this.replayRangeEl) {
+                if (bounds.min_ms !== null && bounds.max_ms !== null && bounds.min_ms !== undefined && bounds.max_ms !== undefined) {
+                    this.replayRangeEl.textContent = `Available tick history: ${this.formatReplayUtcMs(bounds.min_ms)} → ${this.formatReplayUtcMs(bounds.max_ms)}`;
+                } else {
+                    this.replayRangeEl.textContent = 'Is instrument ka tick history data available nahi hai.';
+                }
+            }
+
+            if (this.replayAtInput) {
+                if (bounds.min_ms !== null && bounds.min_ms !== undefined) {
+                    this.replayAtInput.min = this.datetimeLocalFromMs(bounds.min_ms);
+                }
+
+                if (bounds.max_ms !== null && bounds.max_ms !== undefined) {
+                    this.replayAtInput.max = this.datetimeLocalFromMs(bounds.max_ms);
+
+                    if (!this.replayAtInput.value) {
+                        const defaultMs = this.defaultReplayStartValue(bounds);
+                        this.setReplayInputFromMs(defaultMs, true);
+                    }
+                }
+            }
+
+            return;
+        }
+
+        if (this.replayRangeEl) {
+            if (bounds.min !== null && bounds.max !== null && bounds.min !== undefined && bounds.max !== undefined) {
+                this.replayRangeEl.textContent = `Available history: ${this.formatReplayUtc(bounds.min)} → ${this.formatReplayUtc(bounds.max)}`;
+            } else {
+                this.replayRangeEl.textContent = 'Is instrument ka history data available nahi hai.';
+            }
+        }
+
+        if (this.replayAtInput) {
+            if (bounds.min !== null && bounds.min !== undefined) {
+                this.replayAtInput.min = this.datetimeLocalFromEpoch(bounds.min);
+            }
+
+            if (bounds.max !== null && bounds.max !== undefined) {
+                this.replayAtInput.max = this.datetimeLocalFromEpoch(bounds.max);
+
+                if (!this.replayAtInput.value) {
+                    this.replayAtInput.value = this.datetimeLocalFromEpoch(this.defaultReplayStartTime(bounds));
+                }
+            }
+        }
+    }
+
+    defaultReplayStartValue(bounds = this.replayState.bounds) {
+        if (!bounds) {
+            return null;
+        }
+
+        if (bounds.unit === 'ms') {
+            if (bounds.max_ms === null || bounds.max_ms === undefined) {
+                return null;
+            }
+
+            const previous = bounds.previous_ms !== null && bounds.previous_ms !== undefined
+                ? Number(bounds.previous_ms)
+                : Number(bounds.max_ms) - 1000;
+            const min = bounds.min_ms !== null && bounds.min_ms !== undefined ? Number(bounds.min_ms) : previous;
+
+            return Math.max(min, previous);
+        }
+
+        return this.defaultReplayStartTime(bounds);
+    }
+
+    defaultReplayStartTime(bounds = this.replayState.bounds) {
+        if (!bounds || bounds.max === null || bounds.max === undefined) {
+            return null;
+        }
+
+        const previous = bounds.previous !== null && bounds.previous !== undefined
+            ? Number(bounds.previous)
+            : Number(bounds.max) - REPLAY_BASE_STEP_SECONDS;
+
+        if (bounds.min !== null && bounds.min !== undefined) {
+            return Math.max(Number(bounds.min), previous);
+        }
+
+        return previous;
+    }
+
+    applyReplayQuick(kind) {
+        const bounds = this.replayState.bounds;
+
+        if (!bounds) {
+            return;
+        }
+
+        if (bounds.unit === 'ms') {
+            if (bounds.min_ms === null || bounds.max_ms === null || bounds.min_ms === undefined || bounds.max_ms === undefined) {
+                return;
+            }
+
+            let target = this.defaultReplayStartValue(bounds);
+
+            if (kind === 'oldest') {
+                target = bounds.min_ms;
+            } else if (kind === '1y') {
+                target = Math.max(bounds.min_ms, bounds.max_ms - 365 * 86400 * 1000);
+            }
+
+            this.setReplayInputFromMs(target, true);
+            this.hideReplayError();
+            this.queueReplayAvailabilityCheck(0);
+
+            return;
+        }
+
+        if (bounds.min === null || bounds.max === null || bounds.min === undefined || bounds.max === undefined) {
+            return;
+        }
+
+        let target = this.defaultReplayStartTime(bounds);
+
+        if (kind === 'oldest') {
+            target = bounds.min;
+        } else if (kind === '1y') {
+            target = Math.max(bounds.min, bounds.max - 365 * 86400);
+        }
+
+        if (this.replayAtInput) {
+            this.replayAtInput.value = this.datetimeLocalFromEpoch(target);
+            if (this.replayMsInput) {
+                this.replayMsInput.value = '0';
+            }
+            this.hideReplayError();
+            this.queueReplayAvailabilityCheck(0);
+        }
+    }
+
+    async startReplayFromInput() {
+        if (!this.isFeatureAllowed('replay')) {
+            return;
+        }
+
+        this.hideReplayError();
+
+        const micro = this.isMicroReplayMode();
+        const pickedMs = this.replayInputMs();
+
+        if (pickedMs === null) {
+            this.showReplayError('Valid date aur time select karo.');
+            this.renderReplayAvailabilityState('is-missing', 'Valid date aur time select karo.');
+
+            return;
+        }
+
+        try {
+            await this.performReplayStart(micro ? Math.floor(pickedMs / 1000) : pickedMs / 1000, {
+                asMs: micro ? pickedMs : null,
+            });
+        } catch (error) {
+            if (error.name === 'AbortError') {
+                return;
+            }
+
+            this.showReplayError(error.message || 'Replay load nahi hua.');
+            this.showError(error.message || 'Replay load nahi hua.');
+        }
+    }
+
+    async loadReplaySnapshot({ limit = INITIAL_LIMIT, asOf = null, asOfMs = null, before = null, initial = false } = {}) {
+        if (!this.instrument) {
+            return null;
+        }
+
+        const micro = this.isMicroReplayMode() || this.isMicroReplayActive();
+        const mode = micro
+            ? (['ticks', 'range'].includes(this.replayState.mode) ? this.replayState.mode : this.candleType)
+            : 'time';
+        const targetAsOfMs = micro ? Number(asOfMs ?? this.replayState.cursorMs) : null;
+        const targetAsOf = micro
+            ? Math.floor(targetAsOfMs / 1000)
+            : Number(asOf ?? this.replayState.cursor);
+
+        if (micro ? (!Number.isFinite(targetAsOfMs) || targetAsOfMs <= 0) : (!Number.isFinite(targetAsOf) || targetAsOf <= 0)) {
+            throw new Error('Replay time missing hai.');
+        }
+
+        const seq = ++this.requestSeq;
+        this.abortController?.abort();
+        this.abortController = new AbortController();
+        this.loadingOlder = false;
+        this.loadingNewer = false;
+        this.hasMoreNewer = false;
+        this.trimmedNewer = false;
+        this.trimmedOlder = false;
+        this.setHistoryLoading(false);
+        this.hoverCandle = null;
+        this.gapTrackingReady = false;
+        this.viewportReady = false;
+        this.restorePending = false;
+        clearTimeout(this.restoreAlignTimer);
+        this.restoreAlignTimer = null;
+        this.cancelViewAnimation();
+        this.stopLiveTimers();
+        this.setLoading(true);
+        this.hideError();
+
+        try {
+            const payload = await fetchReplay(
+                this.replayUrl,
+                {
+                    instrument: this.instrument,
+                    timeframe: this.timeframe,
+                    limit,
+                    asOf: targetAsOf,
+                    asOfMs: micro ? targetAsOfMs : null,
+                    before,
+                    candleType: micro ? mode : 'time',
+                    candleSize: micro ? this.candleSize : null,
+                },
+                this.abortController.signal
+            );
+
+            if (seq !== this.requestSeq) {
+                return null;
+            }
+
+            const meta = payload.replay || {};
+
+            if (micro) {
+                const metaCursorMs = Number(meta.as_of_ms ?? targetAsOfMs);
+
+                this.replayState.mode = meta.mode || mode;
+                this.replayState.cursor = null;
+                this.replayState.cursorMs = Number.isFinite(metaCursorMs) ? metaCursorMs : targetAsOfMs;
+                this.replayState.nextTimeMs = meta.next_time_ms !== null && meta.next_time_ms !== undefined ? Number(meta.next_time_ms) : null;
+                this.replayState.bucketStartMs = meta.bucket_start_ms ?? null;
+                this.replayState.bucketEndMs = meta.bucket_end_ms ?? null;
+                this.replayState.bucketStart = null;
+                this.replayState.bucketEnd = null;
+                this.replayState.remainingSeconds = 0;
+                this.replayState.partial = false;
+            } else {
+                this.replayState.mode = 'time';
+                this.replayState.cursor = Number(meta.as_of ?? targetAsOf);
+                this.replayState.cursorMs = null;
+                this.replayState.nextTimeMs = null;
+                this.replayState.bucketStart = meta.bucket_start ?? null;
+                this.replayState.bucketEnd = meta.bucket_end ?? null;
+                this.replayState.bucketStartMs = null;
+                this.replayState.bucketEndMs = null;
+                this.replayState.remainingSeconds = Number(meta.remaining_seconds ?? 0);
+                this.replayState.partial = !!meta.partial;
+            }
+
+            this.replayState.atEnd = false;
+
+            this.candles = (payload.candles || []).map((candle) => ({ ...candle }));
+            this.hasMore = !!payload.has_more;
+            this.liveEnabled = false;
+            this.instrumentMeta = payload.instrument || this.instrumentMeta || null;
+            this.setDigits(payload.instrument?.digits ?? this.digits);
+
+            if (payload.instrument?.key) {
+                this.instrumentPicker?.setValue(this.instrument, payload.instrument);
+            }
+
+            if (payload.timeframe) {
+                this.timeframe = payload.timeframe;
+                this.timeframeToken = payload.timeframe;
+            }
+
+            this.updateQuoteLines(null);
+            this.countdown = null;
+            this.quoteLayer?.redraw();
+            this.applySeriesData();
+            this.refreshSwingLevels();
+            this.refreshFvgZones();
+            this.refreshBlockZones();
+            this.focusRecent();
+            this.setScrolledBack(false);
+            this.renderLastLegend();
+            this.syncToolbar();
+            this.engine?.onTimeframeChange();
+            this.engine?.load(this.instrument);
+            this.engine?.onCandlesChanged?.();
+            this.syncReplayUi();
+
+            if (initial) {
+                this.startReplayUiTimer();
+            }
+
+            // Enable lazy older-history loading for replay too (same viewport gate as live loadInitial).
+            window.requestAnimationFrame(() => {
+                if (seq !== this.requestSeq || this.destroyed) {
+                    return;
+                }
+
+                this.gapTrackingReady = true;
+                this.viewportReady = true;
+                this.maybePrefetchHistory();
+            });
+
+            return payload;
+        } catch (error) {
+            if (error.name === 'AbortError' || seq !== this.requestSeq) {
+                return null;
+            }
+
+            throw error;
+        } finally {
+            if (seq === this.requestSeq) {
+                this.setLoading(false);
+            }
+        }
+    }
+
+    playReplay() {
+        if (!this.isFeatureAllowed('replay') || !this.replayState.active || this.replayState.atEnd) {
+            return;
+        }
+
+        this.replayState.playing = true;
+        this.syncReplayUi();
+        this.stepReplay();
+    }
+
+    pauseReplay() {
+        if (this.replayState.timer) {
+            clearTimeout(this.replayState.timer);
+            this.replayState.timer = null;
+        }
+
+        this.replayState.playing = false;
+        this.syncReplayUi();
+        this.updateReplayCountdown();
+    }
+
+    toggleReplayPlayback() {
+        if (this.replayState.playing) {
+            this.pauseReplay();
+        } else {
+            this.playReplay();
+        }
+    }
+
+    scheduleReplayTick() {
+        if (this.replayState.timer) {
+            clearTimeout(this.replayState.timer);
+            this.replayState.timer = null;
+        }
+
+        if (!this.replayState.active || !this.replayState.playing || this.replayState.atEnd) {
+            return;
+        }
+
+        const speed = this.normalizeReplaySpeed(this.replayState.speed);
+        const delay = Math.max(100, Math.round(1000 / speed));
+
+        this.replayState.clockBaseCursor = this.replayState.cursor;
+        this.replayState.clockBaseReal = performance.now();
+        this.replayState.timer = window.setTimeout(() => {
+            this.replayState.timer = null;
+
+            if (this.replayState.active && this.replayState.playing) {
+                this.stepReplay();
+            }
+        }, delay);
+    }
+
+    async stepReplay() {
+        if (!this.replayState.active || this.replayState.busy || this.replayState.atEnd || !this.instrument) {
+            return;
+        }
+
+        if (this.isMicroReplayActive()) {
+            return this.stepMicroReplay();
+        }
+
+        if (!this.replayState.cursor) {
+            return;
+        }
+
+        const seq = this.requestSeq;
+        const previous = {
+            cursor: this.replayState.cursor,
+            bucketStart: this.replayState.bucketStart,
+            bucketEnd: this.replayState.bucketEnd,
+            remainingSeconds: this.replayState.remainingSeconds,
+            partial: this.replayState.partial,
+        };
+        const lastBefore = this.candles.length ? this.candles[this.candles.length - 1] : null;
+        let nextCursor = Number(this.replayState.cursor) + REPLAY_BASE_STEP_SECONDS;
+
+        const normalizeIncoming = (candles) => (candles || [])
+            .map((candle) => ({ ...candle }))
+            .sort((a, b) => a.time - b.time);
+
+        const hasAdvance = (candles) => {
+            if (!lastBefore) {
+                return candles.length > 0;
+            }
+
+            if (candles.some((candle) => candle.time > lastBefore.time)) {
+                return true;
+            }
+
+            const same = candles.find((candle) => candle.time === lastBefore.time);
+
+            if (!same) {
+                return false;
+            }
+
+            return ['open', 'high', 'low', 'close', 'volume']
+                .some((key) => Number(same[key] ?? 0) !== Number(lastBefore[key] ?? 0));
+        };
+
+        this.replayState.busy = true;
+        this.syncReplayUi();
+
+        try {
+            let payload = await fetchReplay(this.replayUrl, {
+                instrument: this.instrument,
+                timeframe: this.timeframe,
+                limit: 2,
+                asOf: nextCursor,
+            });
+
+            if (!this.replayState.active || seq !== this.requestSeq) {
+                return;
+            }
+
+            let meta = payload.replay || {};
+            let incoming = normalizeIncoming(payload.candles);
+
+            if (!hasAdvance(incoming) && meta.next_time !== null && meta.next_time !== undefined) {
+                const jumpCursor = Number(meta.next_time) + REPLAY_BASE_STEP_SECONDS;
+
+                if (Number.isFinite(jumpCursor) && jumpCursor > nextCursor) {
+                    nextCursor = jumpCursor;
+                    payload = await fetchReplay(this.replayUrl, {
+                        instrument: this.instrument,
+                        timeframe: this.timeframe,
+                        limit: 2,
+                        asOf: nextCursor,
+                    });
+
+                    if (!this.replayState.active || seq !== this.requestSeq) {
+                        return;
+                    }
+
+                    meta = payload.replay || {};
+                    incoming = normalizeIncoming(payload.candles);
+                }
+            }
+
+            if (!hasAdvance(incoming)) {
+                this.replayState.cursor = previous.cursor;
+                this.replayState.bucketStart = previous.bucketStart;
+                this.replayState.bucketEnd = previous.bucketEnd;
+                this.replayState.remainingSeconds = previous.remainingSeconds;
+                this.replayState.partial = previous.partial;
+                this.replayState.atEnd = true;
+                this.replayState.playing = false;
+
+                if (this.replayState.timer) {
+                    clearTimeout(this.replayState.timer);
+                    this.replayState.timer = null;
+                }
+
+                this.replayState.clockBaseCursor = null;
+                this.replayState.clockBaseReal = null;
+                this.syncReplayUi();
+                this.updateReplayCountdown();
+                this.showDrawToast('Replay history end — aage candle available nahi hai.');
+
+                return;
+            }
+
+            this.replayState.atEnd = false;
+            this.replayState.cursor = Number(meta.as_of ?? nextCursor);
+            this.replayState.bucketStart = meta.bucket_start ?? this.replayState.bucketStart;
+            this.replayState.bucketEnd = meta.bucket_end ?? this.replayState.bucketEnd;
+            this.replayState.remainingSeconds = Number(meta.remaining_seconds ?? 0);
+            this.replayState.partial = !!meta.partial;
+
+            incoming.forEach((candle) => {
+                const index = this.candles.findIndex((existing) => existing.time === candle.time);
+
+                if (index !== -1) {
+                    this.candles[index] = candle;
+                } else {
+                    this.candles.push(candle);
+                }
+            });
+
+            this.candles.sort((a, b) => a.time - b.time);
+
+            incoming.forEach((candle) => {
+                if (lastBefore !== null && candle.time < lastBefore.time) {
+                    return;
+                }
+
+                this.candleSeries.update(this.toCandlePoint(candle));
+                this.volumeSeries.update(this.toVolumePoint(candle));
+            });
+
+            this.refreshSwingLevels();
+            this.refreshFvgZones();
+            this.refreshBlockZones();
+            this.renderLastLegend();
+
+            if (this.autoScroll && !this.scrolledBack) {
+                this.focusRecent();
+            }
+
+            this.syncReplayUi();
+        } catch (error) {
+            if (error.name !== 'AbortError') {
+                this.pauseReplay();
+                this.showError(error.message || 'Replay step nahi hua.');
+            }
+        } finally {
+            this.replayState.busy = false;
+            this.syncReplayUi();
+
+            if (this.replayState.active && this.replayState.playing && !this.replayState.atEnd && seq === this.requestSeq) {
+                this.scheduleReplayTick();
+            }
+        }
+    }
+
+    async stepMicroReplay() {
+        const seq = this.requestSeq;
+        const previous = {
+            cursorMs: this.replayState.cursorMs,
+            nextTimeMs: this.replayState.nextTimeMs,
+            bucketStartMs: this.replayState.bucketStartMs,
+            bucketEndMs: this.replayState.bucketEndMs,
+            mode: this.replayState.mode,
+        };
+        const lastBefore = this.candles.length ? this.candles[this.candles.length - 1] : null;
+        const lastCloseMs = lastBefore && lastBefore.close_msc !== undefined && lastBefore.close_msc !== null
+            ? Number(lastBefore.close_msc)
+            : (lastBefore ? Number(lastBefore.time) * 1000 : -1);
+        let nextCursorMs = Number(this.replayState.nextTimeMs);
+        const mode = this.replayState.mode;
+        const normalizeIncoming = (candles) => (candles || [])
+            .map((candle) => ({ ...candle }))
+            .sort((a, b) => a.time - b.time);
+        const hasAdvance = (candles) => candles.some((candle) => {
+            if (candle.close_msc !== undefined && candle.close_msc !== null) {
+                return Number(candle.close_msc) > lastCloseMs;
+            }
+
+            return !lastBefore || candle.time > lastBefore.time;
+        });
+
+        const restorePrevious = () => {
+            this.replayState.cursorMs = previous.cursorMs;
+            this.replayState.nextTimeMs = previous.nextTimeMs;
+            this.replayState.bucketStartMs = previous.bucketStartMs;
+            this.replayState.bucketEndMs = previous.bucketEndMs;
+            this.replayState.mode = previous.mode;
+        };
+
+        const markAtEnd = () => {
+            restorePrevious();
+            this.replayState.atEnd = true;
+            this.replayState.playing = false;
+
+            if (this.replayState.timer) {
+                clearTimeout(this.replayState.timer);
+                this.replayState.timer = null;
+            }
+
+            this.replayState.clockBaseCursor = null;
+            this.replayState.clockBaseReal = null;
+            this.syncReplayUi();
+            this.updateReplayCountdown();
+            this.showDrawToast(`Replay history end — aage ${this.replayTypeLabel(mode).toLowerCase()} bar available nahi hai.`);
+        };
+
+        if (!Number.isFinite(nextCursorMs) || nextCursorMs <= 0) {
+            markAtEnd();
+
+            return;
+        }
+
+        this.replayState.busy = true;
+        this.syncReplayUi();
+
+        try {
+            let payload = await fetchReplay(this.replayUrl, {
+                instrument: this.instrument,
+                timeframe: this.timeframe,
+                limit: 2,
+                asOf: Math.floor(nextCursorMs / 1000),
+                asOfMs: nextCursorMs,
+                candleType: mode,
+                candleSize: this.candleSize,
+            });
+
+            if (!this.replayState.active || seq !== this.requestSeq) {
+                return;
+            }
+
+            let meta = payload.replay || {};
+            let incoming = normalizeIncoming(payload.candles);
+
+            if (!hasAdvance(incoming) && meta.next_time_ms !== null && meta.next_time_ms !== undefined) {
+                const jumpCursorMs = Number(meta.next_time_ms);
+
+                if (Number.isFinite(jumpCursorMs) && jumpCursorMs > nextCursorMs) {
+                    nextCursorMs = jumpCursorMs;
+                    payload = await fetchReplay(this.replayUrl, {
+                        instrument: this.instrument,
+                        timeframe: this.timeframe,
+                        limit: 2,
+                        asOf: Math.floor(nextCursorMs / 1000),
+                        asOfMs: nextCursorMs,
+                        candleType: mode,
+                        candleSize: this.candleSize,
+                    });
+
+                    if (!this.replayState.active || seq !== this.requestSeq) {
+                        return;
+                    }
+
+                    meta = payload.replay || {};
+                    incoming = normalizeIncoming(payload.candles);
+                }
+            }
+
+            if (!hasAdvance(incoming)) {
+                markAtEnd();
+
+                return;
+            }
+
+            this.replayState.atEnd = false;
+            this.replayState.mode = meta.mode || mode;
+            const metaCursorMs = Number(meta.as_of_ms ?? nextCursorMs);
+            this.replayState.cursorMs = Number.isFinite(metaCursorMs) ? metaCursorMs : nextCursorMs;
+            this.replayState.nextTimeMs = meta.next_time_ms !== null && meta.next_time_ms !== undefined ? Number(meta.next_time_ms) : null;
+            this.replayState.bucketStartMs = meta.bucket_start_ms ?? null;
+            this.replayState.bucketEndMs = meta.bucket_end_ms ?? null;
+            this.replayState.cursor = null;
+
+            incoming.forEach((candle) => {
+                const index = this.candles.findIndex((existing) => {
+                    if (candle.open_msc !== undefined && candle.open_msc !== null && existing.open_msc !== undefined && existing.open_msc !== null) {
+                        return Number(existing.open_msc) === Number(candle.open_msc);
+                    }
+
+                    return existing.time === candle.time;
+                });
+
+                if (index !== -1) {
+                    this.candles[index] = candle;
+                } else {
+                    this.candles.push(candle);
+                }
+            });
+
+            this.candles.sort((a, b) => {
+                if (a.time !== b.time) {
+                    return a.time - b.time;
+                }
+
+                return Number(a.open_msc || 0) - Number(b.open_msc || 0);
+            });
+
+            incoming.forEach((candle) => {
+                const isNew = !lastBefore
+                    || (candle.open_msc !== undefined && lastBefore.open_msc !== undefined
+                        ? Number(candle.open_msc) > Number(lastBefore.open_msc)
+                        : candle.time > lastBefore.time);
+
+                if (!isNew) {
+                    return;
+                }
+
+                this.candleSeries.update(this.toCandlePoint(candle));
+                this.volumeSeries.update(this.toVolumePoint(candle));
+            });
+
+            this.refreshSwingLevels();
+            this.refreshFvgZones();
+            this.refreshBlockZones();
+            this.renderLastLegend();
+
+            if (this.autoScroll && !this.scrolledBack) {
+                this.focusRecent();
+            }
+
+            this.engine?.onCandlesChanged?.();
+            this.syncReplayUi();
+        } catch (error) {
+            if (error.name !== 'AbortError') {
+                this.pauseReplay();
+                this.showError(error.message || 'Replay step nahi hua.');
+            }
+        } finally {
+            this.replayState.busy = false;
+            this.syncReplayUi();
+
+            if (this.replayState.active && this.replayState.playing && !this.replayState.atEnd && seq === this.requestSeq) {
+                this.scheduleReplayTick();
+            }
+        }
+    }
+
+    startReplayUiTimer() {
+        this.stopReplayUiTimer();
+        this.replayState.uiTimer = window.setInterval(() => {
+            if (this.replayState.active) {
+                this.updateReplayCountdown();
+            }
+        }, COUNTDOWN_TICK_MS);
+        this.updateReplayCountdown();
+    }
+
+    stopReplayUiTimer() {
+        if (this.replayState.uiTimer) {
+            clearInterval(this.replayState.uiTimer);
+            this.replayState.uiTimer = null;
+        }
+    }
+
+    stopReplayTimers() {
+        if (this.replayState.timer) {
+            clearTimeout(this.replayState.timer);
+            this.replayState.timer = null;
+        }
+
+        this.stopReplayUiTimer();
+        this.replayState.playing = false;
+    }
+
+    updateReplayCountdown() {
+        if (!this.replayState.active) {
+            return;
+        }
+
+        if (this.replayState.atEnd) {
+            if (this.replayCountdownEl) {
+                this.replayCountdownEl.textContent = 'End';
+                this.replayCountdownEl.title = 'Replay history end — aage candles available nahi hai';
+            }
+
+            return;
+        }
+
+        if (this.isMicroReplayActive()) {
+            if (this.replayCountdownEl) {
+                const nextMs = Number(this.replayState.nextTimeMs);
+                const label = this.replayTypeLabel(this.replayState.mode).toLowerCase();
+
+                if (Number.isFinite(nextMs) && nextMs > 0) {
+                    this.replayCountdownEl.textContent = `next ${this.formatReplayClockSecMs(nextMs)}`;
+                    this.replayCountdownEl.title = `Next ${label} bar close · ${this.formatReplayUtcMs(nextMs)}`;
+                } else {
+                    this.replayCountdownEl.textContent = 'End';
+                    this.replayCountdownEl.title = `Replay history end — aage ${label} bars available nahi hai`;
+                }
+            }
+
+            return;
+        }
+
+        let effectiveCursor = Number(this.replayState.cursor) || 0;
+        const baseCursor = Number(this.replayState.clockBaseCursor) || 0;
+
+        if (this.replayState.playing && this.replayState.clockBaseReal) {
+            const elapsed = ((performance.now() - this.replayState.clockBaseReal) / 1000)
+                * this.normalizeReplaySpeed(this.replayState.speed)
+                * REPLAY_BASE_STEP_SECONDS;
+            effectiveCursor = baseCursor + Math.min(elapsed, REPLAY_BASE_STEP_SECONDS);
+        }
+
+        const bucketEnd = Number(this.replayState.bucketEnd) || 0;
+        const remaining = Math.max(0, bucketEnd - effectiveCursor);
+
+        if (this.replayCountdownEl) {
+            const stateLabel = this.replayState.partial ? 'forming' : 'next candle';
+            this.replayCountdownEl.textContent = remaining > 0
+                ? `${this.formatReplayDuration(remaining)} left`
+                : 'closing…';
+            this.replayCountdownEl.title = `${this.timeframe} ${stateLabel} · replay cursor based`;
+        }
+    }
+
+    syncReplayUi() {
+        const active = !!this.replayState.active;
+        const atEnd = !!this.replayState.atEnd;
+
+        this.replayToggleBtn?.classList.toggle('is-active', active);
+        this.replayToggleBtn?.setAttribute('aria-pressed', active ? 'true' : 'false');
+
+        if (this.replayBadgeLabelEl) {
+            this.replayBadgeLabelEl.textContent = this.isMicroReplayActive()
+                ? this.replayTypeLabel(this.replayState.mode)
+                : 'Replay';
+        }
+
+        if (this.replayBarEl) {
+            this.replayBarEl.classList.toggle('hidden', !active);
+        }
+
+        if (this.replayPlayBtn) {
+            this.replayPlayBtn.classList.toggle('is-playing', !!this.replayState.playing);
+            this.replayPlayBtn.disabled = !active || atEnd;
+            this.replayPlayBtn.setAttribute('aria-label', atEnd ? 'Replay history end' : (this.replayState.playing ? 'Pause replay' : 'Play replay'));
+
+            if (this.replayPlayLabelEl) {
+                this.replayPlayLabelEl.textContent = atEnd ? 'End' : (this.replayState.playing ? 'Pause' : 'Play');
+            }
+        }
+
+        if (this.replayStepBtn) {
+            this.replayStepBtn.disabled = !active || this.replayState.busy || atEnd;
+
+            if (this.isMicroReplayActive()) {
+                this.replayStepBtn.setAttribute('aria-label', `Step next ${this.replayTypeLabel(this.replayState.mode).toLowerCase()} bar`);
+            } else {
+                this.replayStepBtn.setAttribute('aria-label', 'Step one minute');
+            }
+        }
+
+        if (this.replayTimeEl) {
+            if (this.isMicroReplayActive()) {
+                const cursorMs = Number(this.replayState.cursorMs) || 0;
+
+                this.replayTimeEl.textContent = active && cursorMs > 0
+                    ? this.formatReplayUtcMsCompact(cursorMs)
+                    : '—';
+                this.replayTimeEl.title = active && cursorMs > 0
+                    ? `${this.replayTypeLabel(this.replayState.mode)} replay · ${this.formatReplayUtcMs(cursorMs)}`
+                    : '';
+            } else {
+                const cursor = Number(this.replayState.cursor) || 0;
+
+                this.replayTimeEl.textContent = active && cursor > 0
+                    ? `${this.timeframe} · ${this.formatReplayUtc(cursor - REPLAY_BASE_STEP_SECONDS)}`
+                    : '—';
+                this.replayTimeEl.title = active ? 'Minute replay cursor' : '';
+            }
+        }
+
+        if (active) {
+            this.updateReplayCountdown();
+            window.requestAnimationFrame(() => {
+                if (this.replayState.active) {
+                    this.handleReplayWidgetContainerResize();
+                }
+            });
+        } else if (this.replayCountdownEl) {
+            this.replayCountdownEl.textContent = '—';
+        }
+    }
+
+    readReplayWidgetGeometry() {
+        try {
+            const raw = JSON.parse(window.localStorage.getItem(REPLAY_WIDGET_STORAGE_KEY) || 'null');
+
+            if (raw && [raw.left, raw.top, raw.width, raw.height].every((value) => Number.isFinite(Number(value)))) {
+                return {
+                    left: Number(raw.left),
+                    top: Number(raw.top),
+                    width: Number(raw.width),
+                    height: Number(raw.height),
+                };
+            }
+        } catch (error) {
+            // Storage unavailable or malformed — fall back to default position.
+        }
+
+        return null;
+    }
+
+    writeReplayWidgetGeometry(geometry) {
+        if (!geometry) {
+            return;
+        }
+
+        try {
+            window.localStorage.setItem(REPLAY_WIDGET_STORAGE_KEY, JSON.stringify(geometry));
+        } catch (error) {
+            // Storage unavailable — geometry remains session-only.
+        }
+    }
+
+    clearReplayWidgetGeometry() {
+        try {
+            window.localStorage.removeItem(REPLAY_WIDGET_STORAGE_KEY);
+        } catch (error) {
+            // Storage unavailable.
+        }
+    }
+
+    getReplayWidgetContainer() {
+        return this.replayBarEl?.parentElement || null;
+    }
+
+    replayWidgetLimits() {
+        const container = this.getReplayWidgetContainer();
+        const rect = container?.getBoundingClientRect();
+        const width = rect?.width || REPLAY_WIDGET_BASE_WIDTH;
+        const height = rect?.height || 300;
+        const compact = width <= 640;
+        const defaultWidth = Math.max(
+            1,
+            Math.min(
+                REPLAY_WIDGET_BASE_WIDTH,
+                Math.floor(width - (compact ? 18 : 20)),
+            ),
+        );
+        const maxWidth = Math.max(1, Math.min(REPLAY_WIDGET_MAX_WIDTH, Math.floor(width - 8)));
+        const minWidth = Math.min(REPLAY_WIDGET_MIN_WIDTH, Math.round(defaultWidth * 0.75), maxWidth);
+
+        return {
+            containerWidth: width,
+            containerHeight: height,
+            defaultWidth,
+            maxWidth,
+            minWidth,
+        };
+    }
+
+    captureReplayWidgetGeometry() {
+        const el = this.replayBarEl;
+        const container = this.getReplayWidgetContainer();
+
+        if (!el || !container) {
+            return null;
+        }
+
+        const elRect = el.getBoundingClientRect();
+        const containerRect = container.getBoundingClientRect();
+
+        return {
+            left: elRect.left - containerRect.left,
+            top: elRect.top - containerRect.top,
+            width: elRect.width,
+            height: elRect.height,
+        };
+    }
+
+    applyReplayWidgetGeometry(geometry, { persist = false } = {}) {
+        const el = this.replayBarEl;
+
+        if (!el || !geometry) {
+            return null;
+        }
+
+        const limits = this.replayWidgetLimits();
+        const rawWidth = Number(geometry.width) || limits.defaultWidth;
+        const width = clamp(rawWidth, limits.minWidth, limits.maxWidth);
+        const left = clamp(Number(geometry.left), 6, Math.max(6, limits.containerWidth - width - 6));
+
+        el.style.left = `${left}px`;
+        el.style.right = 'auto';
+        el.style.bottom = 'auto';
+        el.style.top = '6px';
+        el.style.width = `${width}px`;
+        el.style.height = '';
+        el.style.minWidth = '0';
+        el.style.minHeight = '0';
+        el.style.maxWidth = 'none';
+        el.style.maxHeight = 'none';
+        el.style.transform = 'none';
+        this.updateReplayWidgetScale();
+
+        // Height follows the scaled content (fit-content); fall back to the saved/estimated height while hidden.
+        const measuredHeight = el.offsetHeight;
+        const height = measuredHeight > 0 ? measuredHeight : (Number(geometry.height) || Math.round(width * 0.2));
+        const top = clamp(Number(geometry.top), 6, Math.max(6, limits.containerHeight - height - 6));
+        const next = {
+            left: Math.round(left * 100) / 100,
+            top: Math.round(top * 100) / 100,
+            width: Math.round(width * 100) / 100,
+            height: Math.round(height * 100) / 100,
+        };
+
+        el.style.top = `${next.top}px`;
+
+        if (persist) {
+            this.writeReplayWidgetGeometry(next);
+        }
+
+        return next;
+    }
+
+    restoreReplayWidgetLayout() {
+        if (!this.replayBarEl) {
+            return;
+        }
+
+        const saved = this.readReplayWidgetGeometry();
+
+        if (saved) {
+            this.applyReplayWidgetGeometry(saved);
+        } else {
+            this.resetReplayWidgetLayout(false);
+        }
+    }
+
+    resetReplayWidgetLayout(persist = true) {
+        const el = this.replayBarEl;
+
+        if (!el) {
+            return;
+        }
+
+        el.style.left = '';
+        el.style.top = '';
+        el.style.right = '';
+        el.style.bottom = '';
+        el.style.width = '';
+        el.style.height = '';
+        el.style.minWidth = '';
+        el.style.minHeight = '';
+        el.style.maxWidth = '';
+        el.style.maxHeight = '';
+        el.style.transform = '';
+        el.style.removeProperty('--rw-scale');
+
+        if (persist) {
+            this.clearReplayWidgetGeometry();
+        }
+
+        window.requestAnimationFrame(() => this.updateReplayWidgetScale());
+    }
+
+    updateReplayWidgetScale() {
+        const el = this.replayBarEl;
+
+        if (!el || el.classList.contains('hidden')) {
+            return;
+        }
+
+        const width = el.offsetWidth;
+
+        if (!width) {
+            return;
+        }
+
+        const scale = clamp(width / REPLAY_WIDGET_BASE_WIDTH, 0.5, 1.5);
+        el.style.setProperty('--rw-scale', String(Math.round(scale * 1000) / 1000));
+    }
+
+    handleReplayWidgetContainerResize() {
+        const el = this.replayBarEl;
+
+        if (!el || el.classList.contains('hidden')) {
+            return;
+        }
+
+        if (el.style.left || el.style.top) {
+            const current = this.captureReplayWidgetGeometry();
+
+            if (current) {
+                this.applyReplayWidgetGeometry(current);
+            }
+
+            return;
+        }
+
+        this.updateReplayWidgetScale();
+    }
+
+    startReplayWidgetDrag(event) {
+        const el = this.replayBarEl;
+
+        if (!el || (event.pointerType === 'mouse' && event.button !== 0)) {
+            return;
+        }
+
+        if (event.target.closest?.('button, select, input, a, label')) {
+            return;
+        }
+
+        const geometry = this.captureReplayWidgetGeometry();
+
+        if (!geometry) {
+            return;
+        }
+
+        event.preventDefault();
+        event.stopPropagation();
+
+        const applied = this.applyReplayWidgetGeometry(geometry) || geometry;
+        this.replayWidgetDrag = {
+            pointerId: event.pointerId,
+            startX: event.clientX,
+            startY: event.clientY,
+            startLeft: applied.left,
+            startTop: applied.top,
+            width: applied.width,
+            height: applied.height,
+            last: null,
+        };
+        el.classList.add('is-dragging');
+        this.onReplayWidgetDragMove = (moveEvent) => this.handleReplayWidgetDragMove(moveEvent);
+        this.onReplayWidgetDragEnd = (endEvent) => this.handleReplayWidgetDragEnd(endEvent);
+        window.addEventListener('pointermove', this.onReplayWidgetDragMove, true);
+        window.addEventListener('pointerup', this.onReplayWidgetDragEnd, true);
+        window.addEventListener('pointercancel', this.onReplayWidgetDragEnd, true);
+    }
+
+    handleReplayWidgetDragMove(event) {
+        const drag = this.replayWidgetDrag;
+        const el = this.replayBarEl;
+
+        if (!drag || !el || event.pointerId !== drag.pointerId) {
+            return;
+        }
+
+        event.preventDefault();
+
+        const limits = this.replayWidgetLimits();
+        const left = clamp(
+            drag.startLeft + (event.clientX - drag.startX),
+            6,
+            Math.max(6, limits.containerWidth - drag.width - 6),
+        );
+        const top = clamp(
+            drag.startTop + (event.clientY - drag.startY),
+            6,
+            Math.max(6, limits.containerHeight - drag.height - 6),
+        );
+
+        el.style.left = `${left}px`;
+        el.style.top = `${top}px`;
+        drag.last = { left, top };
+    }
+
+    handleReplayWidgetDragEnd(event) {
+        const drag = this.replayWidgetDrag;
+
+        if (drag && event.pointerId !== drag.pointerId) {
+            return;
+        }
+
+        if (this.onReplayWidgetDragMove) {
+            window.removeEventListener('pointermove', this.onReplayWidgetDragMove, true);
+            this.onReplayWidgetDragMove = null;
+        }
+
+        if (this.onReplayWidgetDragEnd) {
+            window.removeEventListener('pointerup', this.onReplayWidgetDragEnd, true);
+            window.removeEventListener('pointercancel', this.onReplayWidgetDragEnd, true);
+            this.onReplayWidgetDragEnd = null;
+        }
+
+        this.replayBarEl?.classList.remove('is-dragging');
+
+        if (drag?.last) {
+            this.writeReplayWidgetGeometry({
+                left: Math.round(drag.last.left * 100) / 100,
+                top: Math.round(drag.last.top * 100) / 100,
+                width: drag.width,
+                height: drag.height,
+            });
+        }
+
+        this.replayWidgetDrag = null;
+    }
+
+    startReplayWidgetResize(event) {
+        const el = this.replayBarEl;
+
+        if (!el || (event.pointerType === 'mouse' && event.button !== 0)) {
+            return;
+        }
+
+        const geometry = this.captureReplayWidgetGeometry();
+
+        if (!geometry) {
+            return;
+        }
+
+        event.preventDefault();
+        event.stopPropagation();
+
+        const applied = this.applyReplayWidgetGeometry(geometry) || geometry;
+        const limits = this.replayWidgetLimits();
+        const bottomGap = limits.containerHeight - (applied.top + applied.height);
+        // Bottom-docked widgets grow upward so aspect-locked resize is not blocked by the container edge.
+        this.replayWidgetResize = {
+            pointerId: event.pointerId,
+            startX: event.clientX,
+            startY: event.clientY,
+            startLeft: applied.left,
+            startTop: applied.top,
+            startBottom: applied.top + applied.height,
+            startWidth: applied.width,
+            startHeight: applied.height,
+            anchorBottom: bottomGap <= 24,
+            last: null,
+        };
+        el.classList.add('is-resizing');
+        this.onReplayWidgetResizeMove = (moveEvent) => this.handleReplayWidgetResizeMove(moveEvent);
+        this.onReplayWidgetResizeEnd = (endEvent) => this.handleReplayWidgetResizeEnd(endEvent);
+        window.addEventListener('pointermove', this.onReplayWidgetResizeMove, true);
+        window.addEventListener('pointerup', this.onReplayWidgetResizeEnd, true);
+        window.addEventListener('pointercancel', this.onReplayWidgetResizeEnd, true);
+    }
+
+    handleReplayWidgetResizeMove(event) {
+        const resize = this.replayWidgetResize;
+        const el = this.replayBarEl;
+
+        if (!resize || !el || event.pointerId !== resize.pointerId) {
+            return;
+        }
+
+        event.preventDefault();
+
+        const limits = this.replayWidgetLimits();
+        const ratio = resize.startWidth / resize.startHeight;
+        const deltaX = event.clientX - resize.startX;
+        const deltaY = event.clientY - resize.startY;
+        const relativeX = Math.abs(deltaX) / resize.startWidth;
+        const relativeY = Math.abs(deltaY) / resize.startHeight;
+        const targetWidth = relativeY > relativeX
+            ? resize.startWidth + deltaY * ratio
+            : resize.startWidth + deltaX;
+        const maxWidthByHorizontal = Math.max(1, limits.containerWidth - resize.startLeft - 6);
+        const maxHeightByVertical = Math.max(
+            1,
+            resize.anchorBottom ? resize.startBottom - 6 : limits.containerHeight - resize.startTop - 6,
+        );
+        const maxWidth = Math.max(1, Math.min(limits.maxWidth, maxWidthByHorizontal, maxHeightByVertical * ratio));
+        const minWidth = Math.min(limits.minWidth, maxWidth);
+        const width = clamp(targetWidth, minWidth, maxWidth);
+
+        el.style.left = `${resize.startLeft}px`;
+        el.style.width = `${width}px`;
+        el.style.height = '';
+        this.updateReplayWidgetScale();
+
+        const measuredHeight = el.offsetHeight;
+        const height = measuredHeight > 0 ? measuredHeight : width / ratio;
+        const top = clamp(
+            resize.anchorBottom ? Math.max(6, resize.startBottom - height) : resize.startTop,
+            6,
+            Math.max(6, limits.containerHeight - height - 6),
+        );
+
+        el.style.top = `${top}px`;
+        resize.last = { top, width, height };
+    }
+
+    handleReplayWidgetResizeEnd(event) {
+        const resize = this.replayWidgetResize;
+
+        if (resize && event.pointerId !== resize.pointerId) {
+            return;
+        }
+
+        if (this.onReplayWidgetResizeMove) {
+            window.removeEventListener('pointermove', this.onReplayWidgetResizeMove, true);
+            this.onReplayWidgetResizeMove = null;
+        }
+
+        if (this.onReplayWidgetResizeEnd) {
+            window.removeEventListener('pointerup', this.onReplayWidgetResizeEnd, true);
+            window.removeEventListener('pointercancel', this.onReplayWidgetResizeEnd, true);
+            this.onReplayWidgetResizeEnd = null;
+        }
+
+        this.replayBarEl?.classList.remove('is-resizing');
+
+        if (resize?.last) {
+            this.writeReplayWidgetGeometry({
+                left: Math.round(resize.startLeft * 100) / 100,
+                top: Math.round(resize.last.top * 100) / 100,
+                width: Math.round(resize.last.width * 100) / 100,
+                height: Math.round(resize.last.height * 100) / 100,
+            });
+        }
+
+        this.replayWidgetResize = null;
+        this.updateReplayWidgetScale();
+    }
+
+    exitReplay() {
+        this.pauseReplay();
+        this.stopReplayTimers();
+        this.replayState.active = false;
+        this.replayState.playing = false;
+        this.replayState.atEnd = false;
+        this.replayState.mode = 'time';
+        this.replayState.cursor = null;
+        this.replayState.cursorMs = null;
+        this.replayState.nextTimeMs = null;
+        this.replayState.bucketStart = null;
+        this.replayState.bucketEnd = null;
+        this.replayState.bucketStartMs = null;
+        this.replayState.bucketEndMs = null;
+        this.replayState.remainingSeconds = 0;
+        this.replayState.partial = false;
+        this.replayState.busy = false;
+
+        const store = window.Alpine?.store?.('popup');
+
+        if (store?.isOpen?.(REPLAY_POPUP)) {
+            store.close(REPLAY_POPUP);
+        }
+
+        this.syncReplayUi();
+
+        return this.loadInitial();
+    }
+
+    isFeatureAllowed(feature) {
+        return this.specialFeatures === null || this.specialFeatures.includes(feature);
+    }
+
+    applySpecialFeatureAccess() {
+        const featureButtons = [
+            ['levels', this.levelsToggleBtn],
+            ['fvg', this.fvgToggleBtn],
+            ['blocks', this.blocksToggleBtn],
+            ['replay', this.replayToggleBtn],
+        ];
+
+        featureButtons.forEach(([feature, button]) => {
+            if (!button) {
+                return;
+            }
+
+            const allowed = this.isFeatureAllowed(feature);
+            button.style.display = allowed ? '' : 'none';
+            button.setAttribute('aria-hidden', allowed ? 'false' : 'true');
+        });
+
+        if (this.toolbarIndicatorsEl) {
+            this.toolbarIndicatorsEl.style.display = featureButtons.some(([feature]) => this.isFeatureAllowed(feature))
+                ? ''
+                : 'none';
+        }
+
+        window.requestAnimationFrame(() => this.updateToolbarScroll());
+    }
+
+    initLevels() {
+        this.levelsState = this.loadLevelsSettings();
+
+        if (!this.isFeatureAllowed('levels')) {
+            this.levelsState = normalizeSwingLevelSettings({ ...this.levelsState, enabled: false });
+        }
+
+        this.levelsToggleBtn?.addEventListener('click', () => this.openLevelsPopup());
+
+        this.levelsEnabledEl?.addEventListener('change', () => {
+            this.updateLevelsState({ enabled: !!this.levelsEnabledEl.checked });
+        });
+
+        this.levelsMarkInputs.forEach((input) => {
+            input.addEventListener('change', () => {
+                const type = input.dataset.chartLevelsMark;
+
+                if (type) {
+                    this.updateLevelsState({ types: { [type]: { mark: !!input.checked } } });
+                }
+            });
+        });
+
+        this.levelsLineInputs.forEach((input) => {
+            input.addEventListener('change', () => {
+                const type = input.dataset.chartLevelsLine;
+
+                if (type) {
+                    this.updateLevelsState({ types: { [type]: { line: !!input.checked } } });
+                }
+            });
+        });
+
+        this.levelsColorInputs.forEach((input) => {
+            input.addEventListener('input', () => {
+                const type = input.dataset.chartLevelsColor;
+
+                if (type) {
+                    this.updateLevelsState({ types: { [type]: { color: input.value } } });
+                }
+            });
+        });
+
+        this.levelsLabelInputs.forEach((input) => {
+            input.addEventListener('input', () => {
+                const type = input.dataset.chartLevelsLabel;
+
+                if (type) {
+                    this.updateLevelsState({ types: { [type]: { label: input.value } } });
+                }
+            });
+        });
+
+        this.levelsGreyUsedEl?.addEventListener('change', () => {
+            this.updateLevelsState({ greyUsed: !!this.levelsGreyUsedEl.checked });
+        });
+
+        this.levelsShowUsedEl?.addEventListener('change', () => {
+            this.updateLevelsState({ showUsed: !!this.levelsShowUsedEl.checked });
+        });
+
+        this.levelsUsedColorEl?.addEventListener('input', () => {
+            this.updateLevelsState({ usedColor: this.levelsUsedColorEl.value });
+        });
+
+        this.levelsUsedLabelEl?.addEventListener('input', () => {
+            this.updateLevelsState({ usedLabel: this.levelsUsedLabelEl.value });
+        });
+
+        this.levelsOpacityEl?.addEventListener('input', () => {
+            this.updateLevelsState({ opacity: Number(this.levelsOpacityEl.value) });
+        });
+
+        this.levelsResetBtn?.addEventListener('click', () => {
+            this.levelsState = normalizeSwingLevelSettings(DEFAULT_SWING_LEVEL_SETTINGS);
+            this.saveLevelsSettings();
+            this.syncLevelsPanel();
+            this.refreshSwingLevels();
+        });
+
+        this.onLevelsPopupClosed = (event) => {
+            if (event.detail === LEVELS_POPUP) {
+                this.levelsToggleBtn?.setAttribute('aria-expanded', 'false');
+            }
+        };
+
+        window.addEventListener('popup-closed', this.onLevelsPopupClosed);
+        this.syncLevelsPanel();
+        this.applyLevelsToChart();
+    }
+
+    loadLevelsSettings() {
+        try {
+            const raw = JSON.parse(window.localStorage.getItem(LEVELS_STORAGE_KEY) || 'null');
+
+            if (window.localStorage.getItem(LEVELS_STORAGE_VERSION_KEY) !== LEVELS_STORAGE_VERSION) {
+                window.localStorage.setItem(LEVELS_STORAGE_VERSION_KEY, LEVELS_STORAGE_VERSION);
+
+                if (raw && typeof raw === 'object') {
+                    const legacyTypes = raw.types && typeof raw.types === 'object' ? raw.types : raw;
+                    const hasLegacyBlankLabel = ['STH', 'STL'].some((key) => legacyTypes?.[key]?.label === '');
+
+                    if (hasLegacyBlankLabel) {
+                        const migrated = normalizeSwingLevelSettings(raw);
+
+                        for (const key of ['STH', 'STL']) {
+                            if (migrated.types[key].label === '') {
+                                migrated.types[key].label = key;
+                            }
+                        }
+
+                        window.localStorage.setItem(LEVELS_STORAGE_KEY, JSON.stringify(migrated));
+
+                        return migrated;
+                    }
+                }
+            }
+
+            return normalizeSwingLevelSettings(raw);
+        } catch {
+            return normalizeSwingLevelSettings(null);
+        }
+    }
+
+    saveLevelsSettings() {
+        try {
+            window.localStorage.setItem(LEVELS_STORAGE_KEY, JSON.stringify(this.levelsState));
+        } catch {
+            // Storage unavailable — levels settings stay for this session.
+        }
+    }
+
+    openLevelsPopup() {
+        if (!this.isFeatureAllowed('levels')) {
+            return;
+        }
+
+        const store = window.Alpine?.store?.('popup');
+
+        if (!store) {
+            return;
+        }
+
+        this.syncLevelsPanel();
+        this.levelsToggleBtn?.setAttribute('aria-expanded', 'true');
+        store.open(LEVELS_POPUP);
+    }
+
+    updateLevelsState(patch) {
+        const wasEnabled = this.levelsState.enabled !== false;
+        const next = normalizeSwingLevelSettings(this.levelsState);
+
+        for (const key of ['enabled', 'greyUsed', 'showUsed', 'usedColor', 'usedLabel', 'opacity']) {
+            if (Object.prototype.hasOwnProperty.call(patch, key)) {
+                next[key] = patch[key];
+            }
+        }
+
+        if (patch.types && typeof patch.types === 'object') {
+            for (const meta of SWING_LEVEL_TYPES) {
+                const item = patch.types[meta.key];
+
+                if (item && typeof item === 'object') {
+                    next.types[meta.key] = { ...next.types[meta.key], ...item };
+                }
+            }
+        }
+
+        this.levelsState = normalizeSwingLevelSettings(next);
+        this.saveLevelsSettings();
+        this.syncLevelsPanel();
+
+        if (wasEnabled !== (this.levelsState.enabled !== false)) {
+            this.refreshSwingLevels();
+        } else {
+            this.applyLevelsToChart();
+        }
+    }
+
+    syncLevelsPanel() {
+        const types = this.levelsState.types || {};
+
+        if (this.levelsEnabledEl) {
+            this.levelsEnabledEl.checked = this.levelsState.enabled !== false;
+        }
+
+        for (const input of this.levelsMarkInputs) {
+            const type = input.dataset.chartLevelsMark;
+
+            if (type && types[type]) {
+                input.checked = types[type].mark !== false;
+            }
+        }
+
+        for (const input of this.levelsLineInputs) {
+            const type = input.dataset.chartLevelsLine;
+
+            if (type && types[type]) {
+                input.checked = types[type].line !== false;
+            }
+        }
+
+        for (const input of this.levelsColorInputs) {
+            const type = input.dataset.chartLevelsColor;
+
+            if (type && types[type] && input.value !== types[type].color) {
+                input.value = types[type].color;
+            }
+        }
+
+        for (const input of this.levelsLabelInputs) {
+            const type = input.dataset.chartLevelsLabel;
+
+            if (type && types[type] && input.value !== types[type].label) {
+                input.value = types[type].label;
+            }
+        }
+
+        if (this.levelsGreyUsedEl) {
+            this.levelsGreyUsedEl.checked = this.levelsState.greyUsed !== false;
+        }
+
+        if (this.levelsShowUsedEl) {
+            this.levelsShowUsedEl.checked = this.levelsState.showUsed !== false;
+        }
+
+        if (this.levelsUsedColorEl && this.levelsUsedColorEl.value !== this.levelsState.usedColor) {
+            this.levelsUsedColorEl.value = this.levelsState.usedColor;
+        }
+
+        if (this.levelsUsedLabelEl && this.levelsUsedLabelEl.value !== this.levelsState.usedLabel) {
+            this.levelsUsedLabelEl.value = this.levelsState.usedLabel;
+        }
+
+        if (this.levelsOpacityEl) {
+            const value = String(this.levelsState.opacity);
+
+            if (this.levelsOpacityEl.value !== value) {
+                this.levelsOpacityEl.value = value;
+            }
+        }
+
+        if (this.levelsOpacityValueEl) {
+            this.levelsOpacityValueEl.textContent = `${this.levelsState.opacity}%`;
+        }
+
+        this.syncLevelsSummary();
+    }
+
+    syncLevelsSummary() {
+        const enabled = this.levelsState.enabled !== false;
+        const counts = summarizeSwingLevels(this.swingLevels);
+
+        for (const el of this.levelsCountEls) {
+            const type = el.dataset.chartLevelsCount;
+
+            if (type && Object.prototype.hasOwnProperty.call(counts, type)) {
+                el.textContent = String(counts[type]);
+            }
+        }
+
+        if (this.levelsSummaryEl) {
+            this.levelsSummaryEl.textContent = enabled
+                ? `${this.swingLevels.length} levels · ${this.candles.length} loaded candles`
+                : `Levels hidden · ${this.candles.length} loaded candles`;
+        }
+    }
+
+    applyLevelsToChart() {
+        const enabled = this.isFeatureAllowed('levels') && this.levelsState?.enabled !== false;
+
+        this.levelsToggleBtn?.classList.toggle('is-active', enabled);
+        this.levelsToggleBtn?.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+        this.engine?.setSwingLevels(enabled ? this.swingLevels : [], this.levelsState);
+        this.syncLevelsSummary();
+    }
+
+    refreshSwingLevels() {
+        this.swingLevels = this.isFeatureAllowed('levels') && this.levelsState?.enabled !== false
+            ? computeSwingLevels(this.candles, 5000)
+            : [];
+        this.applyLevelsToChart();
+    }
+    initFvg() {
+        this.fvgState = this.loadFvgSettings();
+
+        if (!this.isFeatureAllowed('fvg')) {
+            this.fvgState = normalizeFvgSettings({ ...this.fvgState, enabled: false });
+        }
+
+        this.fvgToggleBtn?.addEventListener('click', () => this.openFvgPopup());
+
+        this.fvgEnabledEl?.addEventListener('change', () => {
+            this.updateFvgState({ enabled: !!this.fvgEnabledEl.checked });
+        });
+
+        this.fvgTypeInputs.forEach((input) => {
+            input.addEventListener('change', () => {
+                const type = input.dataset.chartFvgType;
+
+                if (type) {
+                    this.updateFvgState({ types: { [type]: { visible: !!input.checked } } });
+                }
+            });
+        });
+
+        this.fvgColorInputs.forEach((input) => {
+            input.addEventListener('input', () => {
+                const type = input.dataset.chartFvgColor;
+
+                if (type) {
+                    this.updateFvgState({ types: { [type]: { color: input.value } } });
+                }
+            });
+        });
+
+        this.fvgLabelInputs.forEach((input) => {
+            input.addEventListener('input', () => {
+                const type = input.dataset.chartFvgLabel;
+
+                if (type) {
+                    this.updateFvgState({ types: { [type]: { label: input.value } } });
+                }
+            });
+        });
+
+        this.fvgMidlineEl?.addEventListener('change', () => {
+            this.updateFvgState({ midline: !!this.fvgMidlineEl.checked });
+        });
+
+        this.fvgUnmitigatedEl?.addEventListener('change', () => {
+            this.updateFvgState({ unmitigatedOnly: !!this.fvgUnmitigatedEl.checked });
+        });
+
+        this.fvgGreyUsedEl?.addEventListener('change', () => {
+            this.updateFvgState({ greyUsed: !!this.fvgGreyUsedEl.checked });
+        });
+
+        this.fvgShowUsedEl?.addEventListener('change', () => {
+            this.updateFvgState({ showUsed: !!this.fvgShowUsedEl.checked });
+        });
+
+        this.fvgUsedColorEl?.addEventListener('input', () => {
+            this.updateFvgState({ usedColor: this.fvgUsedColorEl.value });
+        });
+
+        this.fvgUsedLabelEl?.addEventListener('input', () => {
+            this.updateFvgState({ usedLabel: this.fvgUsedLabelEl.value });
+        });
+
+        this.fvgFillOpacityEl?.addEventListener('input', () => {
+            this.updateFvgState({ fillOpacity: Number(this.fvgFillOpacityEl.value) });
+        });
+
+        this.fvgResetBtn?.addEventListener('click', () => {
+            this.fvgState = normalizeFvgSettings(DEFAULT_FVG_SETTINGS);
+            this.saveFvgSettings();
+            this.syncFvgPanel();
+            this.refreshFvgZones();
+        });
+
+        this.onFvgPopupClosed = (event) => {
+            if (event.detail === FVG_POPUP) {
+                this.fvgToggleBtn?.setAttribute('aria-expanded', 'false');
+            }
+        };
+
+        window.addEventListener('popup-closed', this.onFvgPopupClosed);
+        this.syncFvgPanel();
+        this.applyFvgToChart();
+    }
+
+    loadFvgSettings() {
+        try {
+            const raw = JSON.parse(window.localStorage.getItem(FVG_STORAGE_KEY) || 'null');
+
+            return normalizeFvgSettings(raw);
+        } catch {
+            return normalizeFvgSettings(null);
+        }
+    }
+
+    saveFvgSettings() {
+        try {
+            window.localStorage.setItem(FVG_STORAGE_KEY, JSON.stringify(this.fvgState));
+        } catch {
+            // Storage unavailable — FVG settings stay for this session.
+        }
+    }
+
+    openFvgPopup() {
+        if (!this.isFeatureAllowed('fvg')) {
+            return;
+        }
+
+        const store = window.Alpine?.store?.('popup');
+
+        if (!store) {
+            return;
+        }
+
+        this.syncFvgPanel();
+        this.fvgToggleBtn?.setAttribute('aria-expanded', 'true');
+        store.open(FVG_POPUP);
+    }
+
+    updateFvgState(patch) {
+        const wasEnabled = this.fvgState.enabled !== false;
+        const next = normalizeFvgSettings(this.fvgState);
+
+        for (const key of ['enabled', 'midline', 'unmitigatedOnly', 'greyUsed', 'showUsed', 'usedColor', 'usedLabel', 'fillOpacity']) {
+            if (Object.prototype.hasOwnProperty.call(patch, key)) {
+                next[key] = patch[key];
+            }
+        }
+
+        if (patch.types && typeof patch.types === 'object') {
+            for (const meta of FVG_TYPES) {
+                const item = patch.types[meta.key];
+
+                if (item && typeof item === 'object') {
+                    next.types[meta.key] = { ...next.types[meta.key], ...item };
+                }
+            }
+        }
+
+        this.fvgState = normalizeFvgSettings(next);
+        this.saveFvgSettings();
+        this.syncFvgPanel();
+
+        if (wasEnabled !== (this.fvgState.enabled !== false)) {
+            this.refreshFvgZones();
+        } else {
+            this.applyFvgToChart();
+        }
+    }
+
+    syncFvgPanel() {
+        const types = this.fvgState.types || {};
+
+        if (this.fvgEnabledEl) {
+            this.fvgEnabledEl.checked = this.fvgState.enabled !== false;
+        }
+
+        for (const input of this.fvgTypeInputs) {
+            const type = input.dataset.chartFvgType;
+
+            if (type && types[type]) {
+                input.checked = types[type].visible !== false;
+            }
+        }
+
+        for (const input of this.fvgColorInputs) {
+            const type = input.dataset.chartFvgColor;
+
+            if (type && types[type] && input.value !== types[type].color) {
+                input.value = types[type].color;
+            }
+        }
+
+        for (const input of this.fvgLabelInputs) {
+            const type = input.dataset.chartFvgLabel;
+
+            if (type && types[type] && input.value !== types[type].label) {
+                input.value = types[type].label;
+            }
+        }
+
+        if (this.fvgMidlineEl) {
+            this.fvgMidlineEl.checked = !!this.fvgState.midline;
+        }
+
+        if (this.fvgUnmitigatedEl) {
+            this.fvgUnmitigatedEl.checked = !!this.fvgState.unmitigatedOnly;
+        }
+
+        if (this.fvgGreyUsedEl) {
+            this.fvgGreyUsedEl.checked = this.fvgState.greyUsed !== false;
+        }
+
+        if (this.fvgShowUsedEl) {
+            this.fvgShowUsedEl.checked = this.fvgState.showUsed !== false;
+        }
+
+        if (this.fvgUsedColorEl && this.fvgUsedColorEl.value !== this.fvgState.usedColor) {
+            this.fvgUsedColorEl.value = this.fvgState.usedColor;
+        }
+
+        if (this.fvgUsedLabelEl && this.fvgUsedLabelEl.value !== this.fvgState.usedLabel) {
+            this.fvgUsedLabelEl.value = this.fvgState.usedLabel;
+        }
+
+        if (this.fvgFillOpacityEl) {
+            const value = String(this.fvgState.fillOpacity);
+
+            if (this.fvgFillOpacityEl.value !== value) {
+                this.fvgFillOpacityEl.value = value;
+            }
+        }
+
+        if (this.fvgFillOpacityValueEl) {
+            this.fvgFillOpacityValueEl.textContent = `${this.fvgState.fillOpacity}%`;
+        }
+
+        this.syncFvgSummary();
+    }
+
+    syncFvgSummary() {
+        const enabled = this.fvgState.enabled !== false;
+        const counts = summarizeFvgZones(this.fvgZones);
+
+        for (const el of this.fvgCountEls) {
+            const type = el.dataset.chartFvgCount;
+
+            if (type && Object.prototype.hasOwnProperty.call(counts, type)) {
+                el.textContent = String(counts[type]);
+            }
+        }
+
+        if (this.fvgSummaryEl) {
+            this.fvgSummaryEl.textContent = enabled
+                ? `${this.fvgZones.length} zones · ${this.candles.length} loaded candles`
+                : `FVG hidden · ${this.candles.length} loaded candles`;
+        }
+    }
+
+    applyFvgToChart() {
+        const enabled = this.isFeatureAllowed('fvg') && this.fvgState?.enabled !== false;
+
+        this.fvgToggleBtn?.classList.toggle('is-active', enabled);
+        this.fvgToggleBtn?.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+        this.engine?.setFvgZones(enabled ? this.fvgZones : [], this.fvgState);
+        this.syncFvgSummary();
+    }
+
+    refreshFvgZones() {
+        this.fvgZones = this.isFeatureAllowed('fvg') && this.fvgState?.enabled !== false
+            ? computeFvgZones(this.candles, 1000)
+            : [];
+        this.applyFvgToChart();
+    }
+
+    initBlocks() {
+        this.blocksState = this.loadBlocksSettings();
+
+        if (!this.isFeatureAllowed('blocks')) {
+            this.blocksState = normalizeBlockSettings({ ...this.blocksState, enabled: false });
+        }
+
+        this.blocksToggleBtn?.addEventListener('click', () => this.openBlocksPopup());
+
+        this.blocksEnabledEl?.addEventListener('change', () => {
+            this.updateBlocksState({ enabled: !!this.blocksEnabledEl.checked });
+        });
+
+        this.blocksTypeInputs.forEach((input) => {
+            input.addEventListener('change', () => {
+                const type = input.dataset.chartBlocksType;
+
+                if (type) {
+                    this.updateBlocksState({ types: { [type]: { visible: !!input.checked } } });
+                }
+            });
+        });
+
+        this.blocksColorInputs.forEach((input) => {
+            input.addEventListener('input', () => {
+                const type = input.dataset.chartBlocksColor;
+
+                if (type) {
+                    this.updateBlocksState({ types: { [type]: { color: input.value } } });
+                }
+            });
+        });
+
+        this.blocksLabelInputs.forEach((input) => {
+            input.addEventListener('input', () => {
+                const type = input.dataset.chartBlocksLabel;
+
+                if (type) {
+                    this.updateBlocksState({ types: { [type]: { label: input.value } } });
+                }
+            });
+        });
+
+        this.blocksMidlineEl?.addEventListener('change', () => {
+            this.updateBlocksState({ midline: !!this.blocksMidlineEl.checked });
+        });
+
+        this.blocksUnmitigatedEl?.addEventListener('change', () => {
+            this.updateBlocksState({ unmitigatedOnly: !!this.blocksUnmitigatedEl.checked });
+        });
+
+        this.blocksGreyUsedEl?.addEventListener('change', () => {
+            this.updateBlocksState({ greyUsed: !!this.blocksGreyUsedEl.checked });
+        });
+
+        this.blocksShowUsedEl?.addEventListener('change', () => {
+            this.updateBlocksState({ showUsed: !!this.blocksShowUsedEl.checked });
+        });
+
+        this.blocksUsedColorEl?.addEventListener('input', () => {
+            this.updateBlocksState({ usedColor: this.blocksUsedColorEl.value });
+        });
+
+        this.blocksUsedLabelEl?.addEventListener('input', () => {
+            this.updateBlocksState({ usedLabel: this.blocksUsedLabelEl.value });
+        });
+
+        this.blocksFillOpacityEl?.addEventListener('input', () => {
+            this.updateBlocksState({ fillOpacity: Number(this.blocksFillOpacityEl.value) });
+        });
+
+        this.blocksResetBtn?.addEventListener('click', () => {
+            this.blocksState = normalizeBlockSettings(DEFAULT_BLOCK_SETTINGS);
+            this.saveBlocksSettings();
+            this.syncBlocksPanel();
+            this.refreshBlockZones();
+        });
+
+        this.onBlocksPopupClosed = (event) => {
+            if (event.detail === BLOCKS_POPUP) {
+                this.blocksToggleBtn?.setAttribute('aria-expanded', 'false');
+            }
+        };
+
+        window.addEventListener('popup-closed', this.onBlocksPopupClosed);
+        this.syncBlocksPanel();
+        this.applyBlocksToChart();
+    }
+
+    loadBlocksSettings() {
+        try {
+            const raw = JSON.parse(window.localStorage.getItem(BLOCKS_STORAGE_KEY) || 'null');
+
+            if (window.localStorage.getItem(BLOCKS_STORAGE_VERSION_KEY) !== BLOCKS_STORAGE_VERSION) {
+                window.localStorage.setItem(BLOCKS_STORAGE_VERSION_KEY, BLOCKS_STORAGE_VERSION);
+
+                if (raw && raw.enabled === true) {
+                    const next = normalizeBlockSettings({ ...raw, enabled: false });
+                    window.localStorage.setItem(BLOCKS_STORAGE_KEY, JSON.stringify(next));
+
+                    return next;
+                }
+            }
+
+            return normalizeBlockSettings(raw);
+        } catch {
+            return normalizeBlockSettings(null);
+        }
+    }
+
+    saveBlocksSettings() {
+        try {
+            window.localStorage.setItem(BLOCKS_STORAGE_KEY, JSON.stringify(this.blocksState));
+        } catch {
+            // Storage unavailable — blocks settings stay for this session.
+        }
+    }
+
+    openBlocksPopup() {
+        if (!this.isFeatureAllowed('blocks')) {
+            return;
+        }
+
+        const store = window.Alpine?.store?.('popup');
+
+        if (!store) {
+            return;
+        }
+
+        this.syncBlocksPanel();
+        this.blocksToggleBtn?.setAttribute('aria-expanded', 'true');
+        store.open(BLOCKS_POPUP);
+    }
+
+    updateBlocksState(patch) {
+        const wasEnabled = this.blocksState.enabled === true;
+        const next = normalizeBlockSettings(this.blocksState);
+
+        for (const key of ['enabled', 'midline', 'unmitigatedOnly', 'greyUsed', 'showUsed', 'usedColor', 'usedLabel', 'fillOpacity']) {
+            if (Object.prototype.hasOwnProperty.call(patch, key)) {
+                next[key] = patch[key];
+            }
+        }
+
+        if (patch.types && typeof patch.types === 'object') {
+            for (const meta of BLOCK_TYPES) {
+                const item = patch.types[meta.key];
+
+                if (item && typeof item === 'object') {
+                    next.types[meta.key] = { ...next.types[meta.key], ...item };
+                }
+            }
+        }
+
+        this.blocksState = normalizeBlockSettings(next);
+        this.saveBlocksSettings();
+        this.syncBlocksPanel();
+
+        if (wasEnabled !== (this.blocksState.enabled === true)) {
+            this.refreshBlockZones();
+        } else {
+            this.applyBlocksToChart();
+        }
+    }
+
+    syncBlocksPanel() {
+        const types = this.blocksState.types || {};
+
+        if (this.blocksEnabledEl) {
+            this.blocksEnabledEl.checked = this.blocksState.enabled === true;
+        }
+
+        for (const input of this.blocksTypeInputs) {
+            const type = input.dataset.chartBlocksType;
+
+            if (type && types[type]) {
+                input.checked = types[type].visible !== false;
+            }
+        }
+
+        for (const input of this.blocksColorInputs) {
+            const type = input.dataset.chartBlocksColor;
+
+            if (type && types[type] && input.value !== types[type].color) {
+                input.value = types[type].color;
+            }
+        }
+
+        for (const input of this.blocksLabelInputs) {
+            const type = input.dataset.chartBlocksLabel;
+
+            if (type && types[type] && input.value !== types[type].label) {
+                input.value = types[type].label;
+            }
+        }
+
+        if (this.blocksMidlineEl) {
+            this.blocksMidlineEl.checked = !!this.blocksState.midline;
+        }
+
+        if (this.blocksUnmitigatedEl) {
+            this.blocksUnmitigatedEl.checked = !!this.blocksState.unmitigatedOnly;
+        }
+
+        if (this.blocksGreyUsedEl) {
+            this.blocksGreyUsedEl.checked = this.blocksState.greyUsed !== false;
+        }
+
+        if (this.blocksShowUsedEl) {
+            this.blocksShowUsedEl.checked = this.blocksState.showUsed !== false;
+        }
+
+        if (this.blocksUsedColorEl && this.blocksUsedColorEl.value !== this.blocksState.usedColor) {
+            this.blocksUsedColorEl.value = this.blocksState.usedColor;
+        }
+
+        if (this.blocksUsedLabelEl && this.blocksUsedLabelEl.value !== this.blocksState.usedLabel) {
+            this.blocksUsedLabelEl.value = this.blocksState.usedLabel;
+        }
+
+        if (this.blocksFillOpacityEl) {
+            const value = String(this.blocksState.fillOpacity);
+
+            if (this.blocksFillOpacityEl.value !== value) {
+                this.blocksFillOpacityEl.value = value;
+            }
+        }
+
+        if (this.blocksFillOpacityValueEl) {
+            this.blocksFillOpacityValueEl.textContent = `${this.blocksState.fillOpacity}%`;
+        }
+
+        this.syncBlocksSummary();
+    }
+
+    syncBlocksSummary() {
+        const enabled = this.blocksState.enabled === true;
+        const counts = summarizeBlockZones(this.blockZones);
+
+        for (const el of this.blocksCountEls) {
+            const type = el.dataset.chartBlocksCount;
+
+            if (type && Object.prototype.hasOwnProperty.call(counts, type)) {
+                el.textContent = String(counts[type]);
+            }
+        }
+
+        if (this.blocksSummaryEl) {
+            this.blocksSummaryEl.textContent = enabled
+                ? `${this.blockZones.length} blocks · ${this.candles.length} loaded candles`
+                : `Blocks hidden · ${this.candles.length} loaded candles`;
+        }
+    }
+
+    applyBlocksToChart() {
+        const enabled = this.isFeatureAllowed('blocks') && this.blocksState?.enabled === true;
+
+        this.blocksToggleBtn?.classList.toggle('is-active', enabled);
+        this.blocksToggleBtn?.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+        this.engine?.setBlockZones(enabled ? this.blockZones : [], this.blocksState);
+        this.syncBlocksSummary();
+    }
+
+    refreshBlockZones() {
+        this.blockZones = this.isFeatureAllowed('blocks') && this.blocksState?.enabled === true
+            ? computeBlockZones(this.candles, 1000)
+            : [];
+        this.applyBlocksToChart();
+    }
+
+    syncRangeMode(active, pinned = false) {
+        this.rangeMode = !!active;
+        this.root.classList.toggle('is-range-mode', this.rangeMode);
+
+        if (this.rangeModeBtn) {
+            this.rangeModeBtn.setAttribute('aria-pressed', this.rangeMode ? 'true' : 'false');
+            this.rangeModeBtn.classList.toggle('is-active', this.rangeMode);
+            this.rangeModeBtn.title = this.rangeMode
+                ? 'Range measure mode on — drag on chart, click outside to clear'
+                : 'Range measure mode — drag on chart to measure';
+        }
+
+        if (this.rangeHintEl) {
+            this.rangeHintEl.classList.toggle('hidden', !this.rangeMode);
+            this.rangeHintEl.textContent = pinned ? 'Range selected · click outside to clear' : 'Range mode · drag on chart to measure';
+        }
+    }
+
+    bindDrawingToolbar() {
+        if (!this.engine) {
+            return;
+        }
+
+        this.toolButtons.forEach((button) => {
+            button.addEventListener('click', () => this.engine.setTool(button.dataset.chartTool));
+        });
+        this.undoBtn?.addEventListener('click', () => this.engine.undo());
+        this.redoBtn?.addEventListener('click', () => this.engine.redo());
+        this.deleteBtn?.addEventListener('click', () => this.engine.deleteAll());
+        this.propsBtn?.addEventListener('click', () => this.openDrawingProperties());
+        this.quickEditPropsBtn?.addEventListener('click', () => this.openDrawingProperties());
+        this.quickEditLockBtn?.addEventListener('click', () => this.engine?.toggleSelectedLock());
+        this.quickEditDuplicateBtn?.addEventListener('click', () => this.engine?.duplicateSelected());
+        this.quickEditDeleteBtn?.addEventListener('click', () => this.engine?.deleteSelected());
+        this.scopeBtn?.addEventListener('click', () => this.engine.toggleScope());
+        this.drawToggleBtn?.addEventListener('click', () => this.toggleDrawDock());
+        this.drawDockScrollEl?.addEventListener('scroll', () => this.updateDrawDockScrollHint(), { passive: true });
+        this.drawingsToggleBtn?.addEventListener('click', () => this.toggleDrawingsPopup());
+
+        this.onDrawingsListClick = (event) => {
+            const deleteBtn = event.target.closest?.('[data-chart-drawing-delete]');
+
+            if (deleteBtn) {
+                event.preventDefault();
+                event.stopPropagation();
+                this.deleteDrawingFromList(Number(deleteBtn.dataset.chartDrawingDelete));
+
+                return;
+            }
+
+            const selectBtn = event.target.closest?.('[data-chart-drawing-select]');
+
+            if (selectBtn) {
+                this.selectDrawingFromList(Number(selectBtn.dataset.chartDrawingSelect));
+            }
+        };
+        this.drawingsListEl?.addEventListener('click', this.onDrawingsListClick);
+
+        this.onDrawingsPopupClosed = (event) => {
+            if (event.detail === DRAWINGS_POPUP) {
+                this.syncDrawingsTrigger();
+            }
+        };
+        window.addEventListener('popup-closed', this.onDrawingsPopupClosed);
+
+        if (typeof ResizeObserver !== 'undefined' && this.drawDockScrollEl) {
+            this.dockResizeObserver = new ResizeObserver(() => this.updateDrawDockScrollHint());
+            this.dockResizeObserver.observe(this.drawDockScrollEl);
+        }
+
+        this.applyDrawDock();
+        this.syncDrawingToolbar(this.engine.getToolbarState());
+    }
+
+    updateDrawDockScrollHint() {
+        const el = this.drawDockScrollEl;
+        const hint = this.drawDockHintEl;
+
+        if (!el || !hint) {
+            return;
+        }
+
+        const max = el.scrollHeight - el.clientHeight;
+        const scrollable = this.drawDockOpen && max > 1;
+
+        hint.hidden = !scrollable;
+
+        if (scrollable) {
+            hint.classList.toggle('is-flipped', el.scrollTop >= max - 1);
+        }
+    }
+
+    toggleDrawDock() {
+        this.drawDockOpen = !this.drawDockOpen;
+        this.applyDrawDock();
+
+        if (!this.drawDockOpen && !this.favorites.enabled) {
+            this.engine?.setTool?.('cursor');
+        }
+
+        window.requestAnimationFrame(() => this.clampFavoritesPosition());
+
+        try {
+            window.localStorage.setItem(DRAW_DOCK_STORAGE_KEY, this.drawDockOpen ? '1' : '0');
+        } catch (error) {
+            // Storage unavailable — toggle still works for this session.
+        }
+    }
+
+    applyDrawDock() {
+        const open = this.drawDockOpen;
+
+        document.documentElement.toggleAttribute('data-draw-dock-collapsed', !open);
+        this.root.classList.toggle('is-draw-dock-open', open);
+        this.drawDockEl?.classList.toggle('is-collapsed', !open);
+        this.drawDockScrollEl?.classList.toggle('hidden', !open);
+        this.drawDockCollapseIcon?.classList.toggle('hidden', !open);
+        this.drawDockCollapseIcon?.classList.toggle('flex', open);
+        this.drawDockExpandIcon?.classList.toggle('hidden', open);
+        this.drawDockExpandIcon?.classList.toggle('flex', !open);
+
+        if (this.drawToggleBtn) {
+            const label = open ? 'Hide drawing tools' : 'Show drawing tools';
+
+            this.drawToggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+            this.drawToggleBtn.setAttribute('aria-label', label);
+            this.drawToggleBtn.title = label;
+        }
+
+        this.updateDrawDockScrollHint();
+    }
+
+    syncDrawingToolbar(state) {
+        this.toolButtons.forEach((button) => {
+            const active = button.dataset.chartTool === state.tool;
+
+            button.classList.toggle('is-active', active);
+            button.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
+
+        this.favoriteButtons.forEach((button) => {
+            const active = button.dataset.chartFavTool === state.tool;
+
+            button.classList.toggle('is-active', active);
+            button.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
+
+        if (this.undoBtn) {
+            this.undoBtn.disabled = !state.canUndo;
+        }
+
+        if (this.redoBtn) {
+            this.redoBtn.disabled = !state.canRedo;
+        }
+
+        if (this.deleteBtn) {
+            const count = state.count || 0;
+
+            this.deleteBtn.disabled = !state.canClear;
+            this.deleteBtn.title = count > 0 ? `Remove all drawings (${count}) — Ctrl+Z to undo` : 'No drawings to remove';
+            this.deleteBtn.setAttribute('aria-label', count > 0 ? `Remove all drawings (${count})` : 'Remove all drawings');
+        }
+
+        if (this.propsBtn) {
+            const locked = state.hasSelection === true && state.selectedLocked === true;
+            this.propsBtn.disabled = !state.hasSelection || locked;
+            this.propsBtn.title = locked ? 'Unlock drawing to edit its properties' : state.hasSelection ? 'Drawing properties' : 'Select a drawing to edit its properties';
+        }
+
+        if (this.quickEditLockBtn) {
+            const locked = state.hasSelection === true && state.selectedLocked === true;
+            this.quickEditLockBtn.disabled = !state.hasSelection;
+            this.quickEditLockBtn.classList.toggle('is-locked', locked);
+            this.quickEditLockBtn.setAttribute('aria-pressed', locked ? 'true' : 'false');
+            const lockLabel = locked ? 'Unlock drawing position' : 'Lock drawing position';
+            this.quickEditLockBtn.title = state.hasSelection ? lockLabel : 'Select a drawing to lock its position';
+            this.quickEditLockBtn.setAttribute('aria-label', lockLabel);
+        }
+
+        if (this.quickEditPropsBtn) {
+            const locked = state.hasSelection === true && state.selectedLocked === true;
+            this.quickEditPropsBtn.disabled = !state.hasSelection || locked;
+            this.quickEditPropsBtn.title = locked ? 'Unlock drawing to edit settings' : 'Edit drawing settings';
+        }
+
+        if (this.quickEditDuplicateBtn) {
+            this.quickEditDuplicateBtn.disabled = !state.hasSelection;
+            this.quickEditDuplicateBtn.title = state.hasSelection ? 'Duplicate drawing (copy is unlocked)' : 'Select a drawing to duplicate';
+        }
+
+        if (this.quickEditDeleteBtn) {
+            const locked = state.hasSelection === true && state.selectedLocked === true;
+            this.quickEditDeleteBtn.disabled = !state.hasSelection || locked;
+            this.quickEditDeleteBtn.title = locked ? 'Unlock drawing to delete' : 'Delete drawing';
+        }
+
+        if (this.propsOpen) {
+            if (state.hasSelection) {
+                this.syncPropsPanel();
+            } else {
+                this.closeDrawingProperties();
+            }
+        }
+
+        if (this.scopeBtn) {
+            this.scopeBtn.disabled = !state.hasSelection;
+            this.scopeBtn.classList.toggle('is-active', state.selectedScope === 'timeframe');
+            this.scopeBtn.title = !state.hasSelection
+                ? 'Select a drawing to change its timeframe scope'
+                : state.selectedScope === 'timeframe'
+                  ? `Visible only on ${state.selectedTimeframe} — click to show on all timeframes`
+                  : 'Visible on all timeframes — click to limit it to the current timeframe';
+
+            if (this.scopeLabel) {
+                this.scopeLabel.textContent = state.selectedScope === 'timeframe' ? (state.selectedTimeframe || 'TF') : 'ALL';
+            }
+        }
+
+        if (this.drawHintEl) {
+            if (state.hint) {
+                this.drawHintEl.textContent = state.hint;
+                this.drawHintEl.classList.remove('hidden');
+                this.drawHintEl.classList.add('inline-flex');
+            } else {
+                this.drawHintEl.classList.add('hidden');
+                this.drawHintEl.classList.remove('inline-flex');
+            }
+        }
+
+        this.syncDrawingsList(state);
+    }
+
+    // ---------------------------------------------------------------- drawings list drawer
+
+    toggleDrawingsPopup() {
+        const store = window.Alpine?.store?.('popup');
+
+        if (!store) {
+            return;
+        }
+
+        if (store.isOpen?.(DRAWINGS_POPUP)) {
+            this.closeDrawingsPopup({ focusTrigger: true });
+        } else {
+            this.openDrawingsPopup();
+        }
+    }
+
+    openDrawingsPopup() {
+        const store = window.Alpine?.store?.('popup');
+
+        if (!store) {
+            return;
+        }
+
+        if (this.propsOpen) {
+            this.closeDrawingProperties();
+        } else if (store.isOpen?.(DRAW_PROPS_POPUP)) {
+            store.close(DRAW_PROPS_POPUP);
+        }
+
+        if (store.isOpen?.(CANVAS_SETTINGS_POPUP)) {
+            store.close(CANVAS_SETTINGS_POPUP);
+        }
+
+        this.drawingsListSignature = '';
+        this.syncDrawingsList();
+        store.open(DRAWINGS_POPUP);
+        this.syncDrawingsTrigger();
+        clearTimeout(this.drawingsFocusTimer);
+        this.drawingsFocusTimer = window.setTimeout(() => {
+            this.drawingsFocusTimer = null;
+
+            if (!window.Alpine?.store?.('popup')?.isOpen?.(DRAWINGS_POPUP)) {
+                return;
+            }
+
+            const selectedRow = this.drawingsListEl?.querySelector('.chart-drawings-row.is-selected');
+            const firstRow = this.drawingsListEl?.querySelector('.chart-drawings-row-main');
+            const focusTarget = selectedRow?.querySelector('.chart-drawings-row-main') || firstRow;
+
+            if (focusTarget) {
+                focusTarget.focus({ preventScroll: true });
+            }
+
+            selectedRow?.scrollIntoView({ block: 'nearest' });
+        }, 90);
+    }
+
+    closeDrawingsPopup({ focusTrigger = false } = {}) {
+        const store = window.Alpine?.store?.('popup');
+
+        if (store?.isOpen?.(DRAWINGS_POPUP)) {
+            store.close(DRAWINGS_POPUP);
+        } else {
+            this.syncDrawingsTrigger();
+        }
+
+        if (focusTrigger) {
+            this.drawingsToggleBtn?.focus({ preventScroll: true });
+        }
+    }
+
+    syncDrawingsTrigger(state = null) {
+        const count = state?.count ?? this.engine?.drawings?.length ?? 0;
+        const isOpen = !!window.Alpine?.store?.('popup')?.isOpen?.(DRAWINGS_POPUP);
+
+        if (this.drawingsCountEl) {
+            this.drawingsCountEl.hidden = count === 0;
+            this.drawingsCountEl.textContent = count > 9 ? '9+' : String(count);
+        }
+
+        if (this.drawingsToggleBtn) {
+            this.drawingsToggleBtn.classList.toggle('is-active', isOpen);
+            this.drawingsToggleBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+            this.drawingsToggleBtn.setAttribute('aria-label', count > 0 ? `Open drawings list (${count} drawing${count === 1 ? '' : 's'})` : 'Open drawings list');
+            this.drawingsToggleBtn.title = count > 0 ? `Drawings list (${count})` : 'Drawings list';
+        }
+    }
+
+    syncDrawingsList(state = null) {
+        if (!this.engine) {
+            return;
+        }
+
+        const drawings = this.engine.listDrawings({ latestFirst: true });
+        const selectedId = this.engine.selectedId ?? null;
+
+        this.syncDrawingsTrigger(state || { count: drawings.length });
+
+        if (this.drawingsPopupCountEl) {
+            this.drawingsPopupCountEl.textContent = String(drawings.length);
+        }
+
+        const hasDrawings = drawings.length > 0;
+
+        if (this.drawingsEmptyEl) {
+            this.drawingsEmptyEl.hidden = hasDrawings;
+        }
+
+        if (this.drawingsListEl) {
+            this.drawingsListEl.hidden = !hasDrawings;
+        }
+
+        const signature = JSON.stringify(drawings.map((drawing) => [
+            drawing.id,
+            drawing.tool,
+            drawing.label ?? null,
+            drawing.settings ?? null,
+            drawing.source ?? null,
+            drawing.timeframe ?? null,
+            drawing.visible !== false,
+            drawing.points ?? [],
+        ]));
+
+        if (signature !== this.drawingsListSignature) {
+            this.drawingsListSignature = signature;
+            this.renderDrawingsList(drawings);
+        }
+
+        this.applyDrawingsListSelection(selectedId);
+    }
+
+    renderDrawingsList(drawings) {
+        if (!this.drawingsListEl) {
+            return;
+        }
+
+        const fragment = document.createDocumentFragment();
+
+        drawings.forEach((drawing) => fragment.append(this.buildDrawingListRow(drawing)));
+        this.drawingsListEl.replaceChildren(fragment);
+    }
+
+    buildDrawingListRow(drawing) {
+        const color = drawingColor(drawing);
+        const safeColor = isHexColor(color) ? color : '#64748b';
+        const row = document.createElement('div');
+        row.className = 'chart-drawings-row';
+        row.dataset.chartDrawingId = String(drawing.id);
+        row.setAttribute('role', 'listitem');
+
+        const main = document.createElement('button');
+        main.type = 'button';
+        main.className = 'chart-drawings-row-main';
+        main.dataset.chartDrawingSelect = String(drawing.id);
+        main.setAttribute('aria-pressed', 'false');
+        main.title = 'Select drawing on chart';
+
+        const swatch = document.createElement('span');
+        swatch.className = 'chart-drawings-swatch';
+        swatch.style.setProperty('--drawing-color', safeColor);
+        swatch.style.backgroundColor = rgbaFromHex(safeColor, 0.14);
+        swatch.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 17L19 5" /><circle cx="5" cy="17" r="2" /><circle cx="19" cy="5" r="2" /></svg>';
+
+        const text = document.createElement('span');
+        text.className = 'chart-drawings-row-text';
+
+        const titleRow = document.createElement('span');
+        titleRow.className = 'chart-drawings-title-row';
+
+        const title = document.createElement('span');
+        title.className = 'chart-drawings-title';
+        title.textContent = this.drawingListTitle(drawing);
+        titleRow.append(title);
+
+        if (drawing.source === 'ai') {
+            const aiBadge = document.createElement('span');
+            aiBadge.className = 'chart-drawings-ai';
+            aiBadge.textContent = 'AI';
+            aiBadge.title = 'Marked by Trader Bot';
+            titleRow.append(aiBadge);
+        }
+
+        if (drawing.settings?.locked === true) {
+            const lockBadge = document.createElement('span');
+            lockBadge.className = 'chart-drawings-lock';
+            lockBadge.title = 'Locked in place';
+            lockBadge.setAttribute('aria-label', 'Locked in place');
+            lockBadge.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="10.5" width="14" height="10" rx="2.2" /><path d="M8.5 10.5V7.8a3.5 3.5 0 0 1 7 0v2.7" /></svg>';
+            titleRow.append(lockBadge);
+        }
+
+        if (drawing.timeframe) {
+            const tfBadge = document.createElement('span');
+            tfBadge.className = 'chart-drawings-tf';
+            tfBadge.textContent = drawing.timeframe;
+            titleRow.append(tfBadge);
+        }
+
+        const subtitle = document.createElement('span');
+        subtitle.className = 'chart-drawings-sub';
+        subtitle.textContent = this.drawingListMeta(drawing);
+
+        text.append(titleRow, subtitle);
+
+        const selectedMark = document.createElement('span');
+        selectedMark.className = 'chart-drawings-selected-mark';
+        selectedMark.setAttribute('aria-hidden', 'true');
+        selectedMark.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7" /></svg>';
+
+        main.append(swatch, text, selectedMark);
+
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'chart-drawings-row-delete';
+        remove.dataset.chartDrawingDelete = String(drawing.id);
+        remove.setAttribute('aria-label', `Delete ${this.drawingListTitle(drawing)}`);
+        remove.title = drawing.settings?.locked === true ? 'Unlock drawing to delete' : 'Delete drawing';
+        remove.disabled = drawing.settings?.locked === true;
+        remove.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16" /><path d="M9 7V4.5h6V7" /><path d="M6.5 7l.9 12.5h9.2L17.5 7" /><path d="M10 11v5M14 11v5" /></svg>';
+
+        row.append(main, remove);
+
+        return row;
+    }
+
+    applyDrawingsListSelection(selectedId) {
+        if (!this.drawingsListEl) {
+            return;
+        }
+
+        this.drawingsListEl.querySelectorAll('[data-chart-drawing-id]').forEach((row) => {
+            const selected = selectedId !== null && selectedId !== undefined && Number(row.dataset.chartDrawingId) === Number(selectedId);
+            row.classList.toggle('is-selected', selected);
+            const main = row.querySelector('[data-chart-drawing-select]');
+
+            if (main) {
+                main.setAttribute('aria-pressed', selected ? 'true' : 'false');
+                main.title = selected ? 'Selected on chart' : 'Select drawing on chart';
+            }
+        });
+    }
+
+    drawingListTitle(drawing) {
+        const settings = drawing?.settings && typeof drawing.settings === 'object' ? drawing.settings : {};
+        const label = typeof drawing?.label === 'string' ? drawing.label.trim() : '';
+        const text = typeof settings.text === 'string' ? settings.text.trim() : '';
+        const settingLabel = typeof settings.label === 'string' ? settings.label.trim() : '';
+
+        return label || text || settingLabel || DRAWING_LIST_TOOL_LABELS[drawing?.tool] || 'Drawing';
+    }
+
+    drawingListMeta(drawing) {
+        const tool = drawing?.tool || '';
+        const toolLabel = DRAWING_LIST_TOOL_LABELS[tool] || 'Drawing';
+        const settings = drawing?.settings && typeof drawing.settings === 'object' ? drawing.settings : {};
+        const points = Array.isArray(drawing?.points) ? drawing.points : [];
+        const fmt = (value) => {
+            const number = Number(value);
+
+            if (!Number.isFinite(number)) {
+                return '—';
+            }
+
+            return number.toFixed(Math.max(0, Math.min(8, Number(this.digits) || 2)));
+        };
+        let detail = '';
+
+        if (tool === 'fvg_zone') {
+            const prices = points.map((point) => Number(point.price)).filter(Number.isFinite);
+
+            if (prices.length >= 2) {
+                detail = `${fmt(Math.max(...prices))} – ${fmt(Math.min(...prices))}`;
+            }
+        } else if (tool === 'candle_marker') {
+            const pattern = typeof settings.pattern === 'string' ? settings.pattern.replaceAll('_', ' ') : '';
+            const price = points[0] ? fmt(points[0].price) : '';
+
+            if (pattern) {
+                detail = pattern;
+            } else if (settings.direction) {
+                detail = String(settings.direction);
+            }
+
+            if (price) {
+                detail = detail ? `${detail} · ${price}` : price;
+            }
+        } else if ((tool === 'long_position' || tool === 'short_position') && points.length >= 3) {
+            detail = `Entry ${fmt(points[0].price)} · Target ${fmt(points[1].price)} · Stop ${fmt(points[2].price)}`;
+        } else if (points.length === 1 && Number.isFinite(Number(points[0]?.price))) {
+            detail = fmt(points[0].price);
+        } else if (points.length >= 2) {
+            const prices = points.map((point) => Number(point.price)).filter(Number.isFinite);
+
+            if (prices.length >= 2) {
+                detail = `${fmt(Math.min(...prices))} – ${fmt(Math.max(...prices))}`;
+            }
+        }
+
+        let meta = toolLabel;
+
+        if (detail) {
+            meta += ` · ${detail}`;
+        }
+
+        if (drawing?.visible === false) {
+            meta += ' · Hidden';
+        }
+
+        return meta;
+    }
+
+    async selectDrawingFromList(id) {
+        if (!this.engine || !Number.isFinite(id)) {
+            return;
+        }
+
+        const drawing = this.engine.findDrawing(id);
+
+        if (!drawing) {
+            this.syncDrawingsList();
+
+            return;
+        }
+
+        if (this.engine.tool !== 'cursor') {
+            this.engine.setTool?.('cursor');
+        }
+
+        await this.focusDrawingForAi(id);
+        this.syncDrawingsList();
+
+        if (window.innerWidth < 640) {
+            this.closeDrawingsPopup();
+        }
+    }
+
+    async deleteDrawingFromList(id) {
+        if (!this.engine || !Number.isFinite(id)) {
+            return;
+        }
+
+        const drawing = this.engine.findDrawing(id);
+
+        if (!drawing) {
+            this.syncDrawingsList();
+
+            return;
+        }
+
+        if (drawing.settings?.locked === true) {
+            this.showDrawToast('Drawing locked hai — delete se pehle unlock karo.');
+            this.syncDrawingsList();
+
+            return;
+        }
+
+        const deleteBtn = this.drawingsListEl?.querySelector(`[data-chart-drawing-delete="${id}"]`);
+
+        if (deleteBtn) {
+            deleteBtn.disabled = true;
+            deleteBtn.classList.add('is-busy');
+        }
+
+        try {
+            await this.engine.deleteDrawings([id]);
+        } finally {
+            this.syncDrawingsList();
+        }
+    }
+
+    setChartInteraction(enabled) {
+        if (!this.chart) {
+            return;
+        }
+
+        if (enabled) {
+            this.applyInteractionOptions();
+        } else {
+            this.chart.applyOptions({
+                handleScroll: { mouseWheel: true, pressedMouseMove: false, horzTouchDrag: false, vertTouchDrag: false },
+                handleScale: { axisPressedMouseMove: false, mouseWheel: true, pinch: true },
+            });
+        }
+    }
+
+    // ---------------------------------------------------------------- view controls (jump to latest · Auto / Free mode switch)
+
+    initViewControls() {
+        this.syncViewControls();
+        window.requestAnimationFrame(() => this.updateTimezonePosition());
+    }
+
+    syncViewControls() {
+        const free = this.freeScale;
+
+        // Auto is the default → no mode button at all; it appears only in Free (manual price scale).
+        if (this.modeControlsEl) {
+            this.modeControlsEl.hidden = !free;
+        }
+
+        if (this.modeToggleBtn) {
+            this.modeToggleBtn.setAttribute('aria-checked', free ? 'false' : 'true');
+            this.modeToggleBtn.setAttribute('aria-label', free ? 'Chart mode: Free — click for Auto' : 'Chart mode: Auto — price scale auto-fit + latest candle follow');
+            this.modeToggleBtn.title = free
+                ? 'Free mode — price scale manual, chart ko upar/niche drag karo · click for Auto'
+                : 'Auto mode — price scale auto-fit + latest candle pe aligned';
+        }
+
+        if (this.viewControlsEl) {
+            this.viewControlsEl.hidden = !this.scrolledBack;
+        }
+
+        if (this.jumpLatestBtn) {
+            this.jumpLatestBtn.hidden = !this.scrolledBack;
+        }
+    }
+
+    /**
+     * Auto mode owns the price scale (autoScale). The moment the user drags the price axis/line,
+     * pinches or price-scales manually, lightweight-charts turns autoScale off — mirror that as a
+     * real Free mode switch (button appears showing "Auto", auto-follow pauses).
+     */
+    watchManualPriceScale() {
+        if (this.destroyed || !this.chart || this.viewMode !== 'auto') {
+            return;
+        }
+
+        if (this.chart.priceScale('right').options().autoScale === false) {
+            this.setViewMode('free');
+        }
+    }
+
+    toggleViewMode() {
+        this.setViewMode(this.freeScale ? 'auto' : 'free');
+    }
+
+    setViewMode(mode) {
+        const next = mode === 'free' ? 'free' : 'auto';
+
+        if (next === this.viewMode) {
+            return;
+        }
+
+        this.viewMode = next;
+
+        try {
+            window.localStorage.setItem(VIEW_MODE_STORAGE_KEY, next);
+        } catch (error) {
+            // Storage unavailable — preference simply lasts for this session.
+        }
+
+        if (this.chart) {
+            this.chart.priceScale('right').applyOptions({ autoScale: next === 'auto' });
+            this.applyInteractionOptions();
+        }
+
+        this.syncViewControls();
+
+        if (next === 'auto' && this.scrolledBack) {
+            this.jumpToLatest();
+        }
+
+        this.schedulePersistViewport();
+    }
+
+    // ---------------------------------------------------------------- viewport persistence (reload keeps the set shape)
+
+    viewportKey() {
+        const candleKey = this.candleType === 'time'
+            ? ''
+            : `|${this.candleType}:${this.candleSize ?? ''}`;
+
+        return `${this.instrument || ''}|${this.timeframeToken || this.timeframe || ''}${candleKey}`;
+    }
+
+    readViewportStore() {
+        try {
+            const raw = JSON.parse(window.localStorage.getItem(VIEWPORT_STORAGE_KEY) || '{}');
+
+            return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+        } catch (error) {
+            return {};
+        }
+    }
+
+    persistViewport() {
+        if (this.destroyed || !this.viewportReady || !this.chart || !this.candles?.length || !this.instrument) {
+            return;
+        }
+
+        try {
+            const timeScale = this.chart.timeScale();
+            const priceScale = this.chart.priceScale('right');
+            const barSpacing = Number(timeScale.options().barSpacing);
+
+            if (!(barSpacing > 0)) {
+                return;
+            }
+
+            const autoScale = !!priceScale.options().autoScale;
+            const logicalRange = timeScale.getVisibleLogicalRange();
+            const span = logicalRange && logicalRange.to > logicalRange.from ? logicalRange.to - logicalRange.from : null;
+            const range = autoScale ? null : priceScale.getVisibleRange?.();
+            const priceRange =
+                range && Number.isFinite(range.from) && Number.isFinite(range.to) && range.to > range.from
+                    ? { from: range.from, to: range.to }
+                    : null;
+            const store = this.readViewportStore();
+
+            store[this.viewportKey()] = { span, barSpacing, autoScale, priceRange };
+            window.localStorage.setItem(VIEWPORT_STORAGE_KEY, JSON.stringify(store));
+        } catch (error) {
+            // Storage unavailable — reload simply falls back to the default focus.
+        }
+    }
+
+    schedulePersistViewport() {
+        if (this.viewportSaveTimer) {
+            clearTimeout(this.viewportSaveTimer);
+        }
+
+        this.viewportSaveTimer = setTimeout(() => {
+            this.viewportSaveTimer = null;
+            this.persistViewport();
+        }, 350);
+    }
+
+    /**
+     * Restores the user's set view for the same instrument + timeframe: same time-scale zoom
+     * (bar spacing) anchored to the latest candle with the quote-card gap intact, plus a manual
+     * price-scale range when the user had pinched / dragged the price axis.
+     */
+    restoreViewport() {
+        if (!this.chart || !this.candles?.length || !this.instrument) {
+            return false;
+        }
+
+        const saved = this.readViewportStore()[this.viewportKey()];
+
+        if (!saved || typeof saved !== 'object') {
+            return false;
+        }
+
+        const timeScale = this.chart.timeScale();
+        const width = timeScale.width();
+        const savedSpacing = Number(saved.barSpacing);
+        // Logical slot span is width-independent, so the same candles-per-screen survive while
+        // the price scale settles (its width changes between load and final layout).
+        const savedSpan = Number(saved.span);
+        let span = Number.isFinite(savedSpan) && savedSpan > 2 ? savedSpan : 0;
+
+        if (!(span > 2) && width > 0 && savedSpacing > 0) {
+            span = Math.max(2, width / savedSpacing - 1);
+        }
+
+        if (!(span > 2)) {
+            return false;
+        }
+
+        const effectiveSpacing = width > 0 ? width / span : 0;
+        const rightBlank = Math.max(0, this.latestRightBars(effectiveSpacing));
+        const to = this.candles.length - 1 + rightBlank;
+
+        timeScale.setVisibleLogicalRange({ from: to - span, to });
+
+        const priceScale = this.chart.priceScale('right');
+        const priceRange = saved.priceRange;
+        const hasPriceRange =
+            priceRange &&
+            Number.isFinite(Number(priceRange.from)) &&
+            Number.isFinite(Number(priceRange.to)) &&
+            Number(priceRange.to) > Number(priceRange.from);
+
+        let dataMin = Infinity;
+        let dataMax = -Infinity;
+
+        for (const candle of this.candles) {
+            const low = Number(candle.low);
+            const high = Number(candle.high);
+
+            if (Number.isFinite(low) && low < dataMin) {
+                dataMin = low;
+            }
+
+            if (Number.isFinite(high) && high > dataMax) {
+                dataMax = high;
+            }
+        }
+
+        // A manual range saved for another symbol / stale price must never hide the current candles.
+        const manualRangeFitsData =
+            hasPriceRange &&
+            Number.isFinite(dataMin) &&
+            Number.isFinite(dataMax) &&
+            Number(priceRange.from) <= dataMax &&
+            Number(priceRange.to) >= dataMin;
+
+        if (saved.autoScale === false && manualRangeFitsData) {
+            priceScale.applyOptions({ autoScale: false });
+            priceScale.setVisibleRange({ from: Number(priceRange.from), to: Number(priceRange.to) });
+
+            // A manual price scale means Free mode now (button shows "Auto" to return).
+            if (this.viewMode !== 'free') {
+                this.setViewMode('free');
+            }
+        } else if (saved.autoScale === true || saved.autoScale === false) {
+            priceScale.applyOptions({ autoScale: true });
+
+            if (saved.autoScale === false && this.viewMode !== 'auto') {
+                this.setViewMode('auto');
+            }
+        }
+
+        return true;
+    }
+
+    applyInteractionOptions() {
+        if (!this.chart) {
+            return;
+        }
+
+        this.chart.applyOptions({
+            handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true },
+            handleScale: { axisPressedMouseMove: { time: true, price: true }, mouseWheel: true, pinch: true },
+        });
+    }
+
+    isAtRightEdge(range) {
+        const len = this.candles.length;
+
+        if (this.trimmedNewer) {
+            return false;
+        }
+
+        if (!range || len === 0) {
+            return true;
+        }
+
+        // The latest candle counts as settled only when it sits left of the quote card with its gap;
+        // otherwise the Jump-to-latest button is offered to restore the proper view.
+        return range.to + 0.001 >= len - 1 + this.requiredRightBars(range);
+    }
+
+    maybePrefetchHistory() {
+        if (!this.viewportReady || !this.chart || this.candles.length === 0) {
+            return;
+        }
+
+        const range = this.chart.timeScale().getVisibleLogicalRange();
+
+        if (!range) {
+            return;
+        }
+
+        if (range.from < HISTORY_PREFETCH_BARS) {
+            this.loadOlder();
+        }
+
+        if (this.trimmedNewer && this.hasMoreNewer && range.to > this.candles.length - HISTORY_PREFETCH_BARS) {
+            this.loadNewer();
+        }
+    }
+
+    handleVisibleRangeChange(range) {
+        if (range && this.viewportReady) {
+            if (range.from < HISTORY_PREFETCH_BARS) {
+                this.loadOlder();
+            }
+
+            if (this.trimmedNewer && this.hasMoreNewer && range.to > this.candles.length - HISTORY_PREFETCH_BARS) {
+                this.loadNewer();
+            }
+        }
+
+        this.setScrolledBack(!this.isAtRightEdge(range));
+        this.schedulePersistViewport();
+    }
+
+    setScrolledBack(value) {
+        if (this.scrolledBack === value) {
+            return;
+        }
+
+        this.scrolledBack = value;
+
+        if (this.jumpLatestBtn) {
+            this.jumpLatestBtn.hidden = !value;
+        }
+
+        if (this.viewControlsEl) {
+            this.viewControlsEl.hidden = !value;
+        }
+    }
+
+    cancelViewAnimation() {
+        if (this.viewAnimFrame !== null) {
+            window.cancelAnimationFrame(this.viewAnimFrame);
+            this.viewAnimFrame = null;
+        }
+    }
+
+    async jumpToLatest() {
+        const len = this.candles.length;
+
+        if (len === 0 || !this.chart) {
+            return;
+        }
+
+        if (this.trimmedNewer) {
+            await this.loadInitial();
+
+            return;
+        }
+
+        this.animateVisibleRange(this.latestVisibleRange());
+    }
+
+    animateVisibleRange(target, duration = 220) {
+        const timeScale = this.chart.timeScale();
+        const start = timeScale.getVisibleLogicalRange();
+
+        this.cancelViewAnimation();
+
+        if (!start) {
+            timeScale.setVisibleLogicalRange(target);
+
+            return;
+        }
+
+        if (Math.abs(start.to - target.to) < 0.5 && Math.abs(start.from - target.from) < 0.5) {
+            return;
+        }
+
+        const t0 = performance.now();
+        const step = (now) => {
+            const k = Math.min(1, (now - t0) / duration);
+            const eased = 1 - Math.pow(1 - k, 3);
+
+            timeScale.setVisibleLogicalRange({
+                from: start.from + (target.from - start.from) * eased,
+                to: start.to + (target.to - start.to) * eased,
+            });
+
+            if (k < 1) {
+                this.viewAnimFrame = window.requestAnimationFrame(step);
+            } else {
+                this.viewAnimFrame = null;
+            }
+        };
+
+        this.viewAnimFrame = window.requestAnimationFrame(step);
+    }
+
+    showDrawToast(message) {
+        if (!this.drawToastEl) {
+            return;
+        }
+
+        this.drawToastEl.textContent = message;
+        this.drawToastEl.classList.remove('hidden');
+        clearTimeout(this.drawToastTimer);
+        this.drawToastTimer = setTimeout(() => this.drawToastEl?.classList.add('hidden'), 3500);
+    }
+
+    // ---------------------------------------------------------------- favorites floating tools box
+
+    favoriteToolNames() {
+        return this.toolButtons.map((button) => button.dataset.chartTool).filter(Boolean);
+    }
+
+    loadFavorites() {
+        const available = this.favoriteToolNames();
+        const state = { enabled: false, tools: [], x: null, y: null };
+
+        try {
+            const raw = JSON.parse(window.localStorage.getItem(FAVORITES_STORAGE_KEY) || 'null');
+
+            if (raw && typeof raw === 'object') {
+                state.enabled = raw.enabled === true;
+
+                if (Array.isArray(raw.tools)) {
+                    const seen = new Set();
+
+                    for (const tool of raw.tools) {
+                        if (available.includes(tool) && !seen.has(tool)) {
+                            seen.add(tool);
+                            state.tools.push(tool);
+                        }
+                    }
+                }
+
+                if (Number.isFinite(Number(raw.x))) {
+                    state.x = Number(raw.x);
+                }
+
+                if (Number.isFinite(Number(raw.y))) {
+                    state.y = Number(raw.y);
+                }
+            }
+        } catch (error) {
+            // Storage unavailable - start with favorites off.
+        }
+
+        this.favorites = state;
+    }
+
+    saveFavorites() {
+        try {
+            window.localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(this.favorites));
+        } catch (error) {
+            // Storage unavailable - favorites still work for this session.
+        }
+    }
+
+    starIconMarkup() {
+        return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.6l2.5 5.1 5.6.8-4 3.9.9 5.6L12 16.4 7 19l.9-5.6-4-3.9 5.6-.8L12 3.6z" /></svg>';
+    }
+
+    createStarButton(tool, label) {
+        const star = document.createElement('button');
+
+        star.type = 'button';
+        star.className = 'chart-tool-fav';
+        star.dataset.chartFavoriteToggle = tool;
+        star.setAttribute('aria-pressed', 'false');
+        star.setAttribute('aria-label', `Add ${label} to favorites`);
+        star.title = `Add ${label} to favorites`;
+        star.innerHTML = this.starIconMarkup();
+        star.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            this.toggleFavorite(tool);
+        });
+
+        return star;
+    }
+
+    initFavorites() {
+        this.loadFavorites();
+
+        const els = {
+            toggleBtn: this.root.querySelector('[data-chart-favorites-toggle]'),
+            boxEl: this.root.querySelector('[data-chart-favorites-box]'),
+            dragEl: this.root.querySelector('[data-chart-favorites-drag]'),
+            listEl: this.root.querySelector('[data-chart-favorites-list]'),
+            emptyEl: this.root.querySelector('[data-chart-favorites-empty]'),
+            countEl: this.root.querySelector('[data-chart-favorites-count]'),
+            closeBtn: this.root.querySelector('[data-chart-favorites-close]'),
+        };
+
+        this.favoritesEls = els;
+
+        this.toolButtons.forEach((button) => {
+            if (!button.dataset.chartTool) {
+                return;
+            }
+
+            const slot = document.createElement('div');
+            slot.className = 'chart-tool-slot';
+            button.parentNode.insertBefore(slot, button);
+            slot.appendChild(button);
+
+            const def = toolDef(button.dataset.chartTool);
+            const label = def?.label || button.getAttribute('aria-label') || button.dataset.chartTool;
+            slot.appendChild(this.createStarButton(button.dataset.chartTool, label));
+        });
+
+        els.toggleBtn?.addEventListener('click', () => this.setFavoritesEnabled(!this.favorites.enabled));
+        els.closeBtn?.addEventListener('click', () => this.setFavoritesEnabled(false));
+
+        this.onFavoritesDragMove = (event) => this.handleFavoritesDragMove(event);
+        this.onFavoritesDragEnd = (event) => this.handleFavoritesDragEnd(event);
+
+        els.dragEl?.addEventListener('pointerdown', (event) => {
+            if (event.pointerType === 'mouse' && event.button !== 0) {
+                return;
+            }
+
+            if (event.target.closest('[data-chart-favorites-close]') || !els.boxEl) {
+                return;
+            }
+
+            event.preventDefault();
+
+            this.favoritesDrag = {
+                pointerId: event.pointerId,
+                startX: event.clientX,
+                startY: event.clientY,
+                originX: parseFloat(els.boxEl.style.left) || 0,
+                originY: parseFloat(els.boxEl.style.top) || 0,
+            };
+
+            els.boxEl.classList.add('is-dragging');
+            window.addEventListener('pointermove', this.onFavoritesDragMove, true);
+            window.addEventListener('pointerup', this.onFavoritesDragEnd, true);
+            window.addEventListener('pointercancel', this.onFavoritesDragEnd, true);
+        });
+
+        this.applyFavoritesMode();
+    }
+
+    applyFavoritesMode() {
+        const enabled = this.favorites.enabled === true;
+
+        this.drawDockEl?.classList.toggle('is-favorites-mode', enabled);
+
+        if (enabled) {
+            this.favoritesEls?.boxEl?.classList.remove('hidden');
+            this.renderFavoritesBox();
+            this.ensureFavoritesPosition();
+            window.requestAnimationFrame(() => this.clampFavoritesPosition());
+        } else {
+            this.favoritesEls?.boxEl?.classList.add('hidden');
+        }
+
+        this.syncFavoritesUI();
+    }
+
+    setFavoritesEnabled(enabled) {
+        this.favorites.enabled = !!enabled;
+        this.saveFavorites();
+        this.applyFavoritesMode();
+    }
+
+    toggleFavorite(tool) {
+        if (!this.favoriteToolNames().includes(tool)) {
+            return;
+        }
+
+        if (this.favorites.tools.includes(tool)) {
+            this.favorites.tools = this.favorites.tools.filter((item) => item !== tool);
+        } else {
+            this.favorites.tools = [...this.favorites.tools, tool];
+        }
+
+        this.saveFavorites();
+        this.renderFavoritesBox();
+    }
+
+    renderFavoritesBox() {
+        const els = this.favoritesEls;
+
+        if (!els?.listEl) {
+            return;
+        }
+
+        const available = this.favoriteToolNames();
+        this.favorites.tools = this.favorites.tools.filter((tool) => available.includes(tool));
+        els.listEl.textContent = '';
+        this.favoriteButtons = [];
+
+        for (const tool of this.favorites.tools) {
+            const source = this.toolButtons.find((button) => button.dataset.chartTool === tool);
+
+            if (!source) {
+                continue;
+            }
+
+            const def = toolDef(tool);
+            const label = def?.label || source.getAttribute('aria-label') || tool;
+            const slot = document.createElement('div');
+            const btn = document.createElement('button');
+
+            slot.className = 'chart-tool-slot';
+
+            btn.type = 'button';
+            btn.className = 'chart-tool-btn chart-fav-btn';
+            btn.dataset.chartFavTool = tool;
+            btn.title = `${label} - click to use`;
+            btn.setAttribute('aria-label', label);
+            btn.setAttribute('aria-pressed', 'false');
+
+            const sourceSvg = source.querySelector('svg');
+
+            if (sourceSvg) {
+                btn.appendChild(sourceSvg.cloneNode(true));
+            } else {
+                btn.textContent = label.slice(0, 1);
+            }
+
+            btn.addEventListener('click', () => this.engine?.setTool(tool));
+
+            const star = this.createStarButton(tool, label);
+            star.classList.add('is-active');
+            slot.append(btn, star);
+            els.listEl.appendChild(slot);
+            this.favoriteButtons.push(btn);
+        }
+
+        if (els.emptyEl) {
+            els.emptyEl.hidden = this.favorites.tools.length > 0;
+        }
+
+        if (els.countEl) {
+            els.countEl.textContent = String(this.favorites.tools.length);
+        }
+
+        this.syncFavoritesUI();
+
+        if (this.favorites.enabled) {
+            window.requestAnimationFrame(() => this.clampFavoritesPosition());
+        }
+    }
+
+    syncFavoritesUI() {
+        const els = this.favoritesEls;
+
+        if (!els) {
+            return;
+        }
+
+        const enabled = this.favorites.enabled === true;
+        const tool = this.engine?.tool || 'cursor';
+
+        this.drawDockEl?.classList.toggle('is-favorites-mode', enabled);
+
+        if (els.toggleBtn) {
+            els.toggleBtn.classList.toggle('is-active', enabled);
+            els.toggleBtn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+            els.toggleBtn.setAttribute('aria-label', enabled ? 'Hide favorites box' : 'Show favorites box');
+            els.toggleBtn.title = enabled ? 'Favorites ON - click to hide favorites box' : 'Favorites - pin your most-used tools';
+        }
+
+        this.root.querySelectorAll('[data-chart-favorite-toggle]').forEach((star) => {
+            const key = star.dataset.chartFavoriteToggle;
+            const active = this.favorites.tools.includes(key);
+            const def = toolDef(key);
+            const label = def?.label || key;
+
+            star.classList.toggle('is-active', active);
+            star.setAttribute('aria-pressed', active ? 'true' : 'false');
+            star.setAttribute('aria-label', active ? `Remove ${label} from favorites` : `Add ${label} to favorites`);
+            star.title = active ? `Remove ${label} from favorites` : `Add ${label} to favorites`;
+        });
+
+        this.favoriteButtons.forEach((btn) => {
+            const active = btn.dataset.chartFavTool === tool;
+
+            btn.classList.toggle('is-active', active);
+            btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
+
+        if (els.countEl) {
+            els.countEl.textContent = String(this.favorites.tools.length);
+        }
+
+        if (els.emptyEl) {
+            els.emptyEl.hidden = this.favorites.tools.length > 0;
+        }
+    }
+
+    ensureFavoritesPosition() {
+        const box = this.favoritesEls?.boxEl;
+        const parent = box?.offsetParent;
+
+        if (!box || !parent) {
+            return;
+        }
+
+        if (this.favorites.x === null || this.favorites.y === null) {
+            const parentRect = parent.getBoundingClientRect();
+            const dockRect = this.drawDockEl?.getBoundingClientRect();
+            const dockOpen = this.drawDockOpen && dockRect && dockRect.width > 0;
+            const defaultX = dockOpen ? Math.round(dockRect.right - parentRect.left + 10) : 12;
+
+            this.placeFavoritesBox(defaultX, 12);
+        } else {
+            this.placeFavoritesBox(this.favorites.x, this.favorites.y);
+        }
+    }
+
+    clampFavoritesPosition() {
+        const box = this.favoritesEls?.boxEl;
+
+        if (!box || box.classList.contains('hidden') || !box.offsetParent) {
+            return;
+        }
+
+        const left = parseFloat(box.style.left);
+        const top = parseFloat(box.style.top);
+
+        this.placeFavoritesBox(
+            Number.isFinite(left) ? left : (this.favorites.x ?? 12),
+            Number.isFinite(top) ? top : (this.favorites.y ?? 12),
+        );
+    }
+
+    placeFavoritesBox(x, y) {
+        const box = this.favoritesEls?.boxEl;
+
+        if (!box) {
+            return;
+        }
+
+        const parent = box.offsetParent;
+        const parentWidth = parent?.clientWidth || parent?.offsetWidth || 0;
+        const parentHeight = parent?.clientHeight || parent?.offsetHeight || 0;
+        const maxX = Math.max(4, parentWidth - box.offsetWidth - 4);
+        const maxY = Math.max(4, parentHeight - box.offsetHeight - 4);
+        const left = clamp(Math.round(Number(x) || 0), 4, maxX);
+        const top = clamp(Math.round(Number(y) || 0), 4, maxY);
+
+        box.style.left = `${left}px`;
+        box.style.top = `${top}px`;
+        this.favorites.x = left;
+        this.favorites.y = top;
+    }
+
+    handleFavoritesDragMove(event) {
+        const drag = this.favoritesDrag;
+
+        if (!drag || event.pointerId !== drag.pointerId) {
+            return;
+        }
+
+        event.preventDefault();
+        this.placeFavoritesBox(
+            drag.originX + (event.clientX - drag.startX),
+            drag.originY + (event.clientY - drag.startY),
+        );
+    }
+
+    handleFavoritesDragEnd(event) {
+        const drag = this.favoritesDrag;
+
+        if (!drag || event.pointerId !== drag.pointerId) {
+            return;
+        }
+
+        this.favoritesDrag = null;
+        this.favoritesEls?.boxEl?.classList.remove('is-dragging');
+        window.removeEventListener('pointermove', this.onFavoritesDragMove, true);
+        window.removeEventListener('pointerup', this.onFavoritesDragEnd, true);
+        window.removeEventListener('pointercancel', this.onFavoritesDragEnd, true);
+        this.saveFavorites();
+    }
+
+    // ---------------------------------------------------------------- canvas settings (right-click)
+
+    loadCanvasSettings() {
+        const settings = { ...DEFAULT_CANVAS_SETTINGS };
+
+        try {
+            const raw = JSON.parse(window.localStorage.getItem(CANVAS_SETTINGS_STORAGE_KEY) || 'null');
+
+            if (raw && typeof raw === 'object') {
+                for (const key of ['showTimer', 'showSpread', 'showAsk', 'showBid']) {
+                    if (typeof raw[key] === 'boolean') {
+                        settings[key] = raw[key];
+                    }
+                }
+
+                if (isHexColor(raw.upColor)) {
+                    settings.upColor = raw.upColor.toLowerCase();
+                }
+
+                if (isHexColor(raw.downColor)) {
+                    settings.downColor = raw.downColor.toLowerCase();
+                }
+            }
+        } catch (error) {
+            // Storage unavailable — use safe defaults.
+        }
+
+        this.canvasSettings = settings;
+    }
+
+    saveCanvasSettings() {
+        try {
+            window.localStorage.setItem(CANVAS_SETTINGS_STORAGE_KEY, JSON.stringify(this.canvasSettings));
+        } catch (error) {
+            // Storage unavailable — settings still apply for this session.
+        }
+    }
+
+    candleColors() {
+        const p = palette(isDark());
+        const up = this.canvasSettings.upColor || p.up;
+        const down = this.canvasSettings.downColor || p.down;
+        const alpha = isDark() ? 0.32 : 0.35;
+
+        return {
+            up,
+            down,
+            volumeUp: rgbaFromHex(up, alpha),
+            volumeDown: rgbaFromHex(down, alpha),
+        };
+    }
+
+    applyCandleColors() {
+        if (!this.candleSeries) {
+            return;
+        }
+
+        const colors = this.candleColors();
+
+        this.candleSeries.applyOptions({
+            upColor: colors.up,
+            downColor: colors.down,
+            wickUpColor: colors.up,
+            wickDownColor: colors.down,
+        });
+        this.volumeSeries?.setData(this.volumeData());
+    }
+
+    initCanvasSettings() {
+        const popupEl = this.root.querySelector('[data-chart-canvas-settings]');
+        const els = {
+            popupEl,
+            toggles: {},
+            presets: popupEl ? Array.from(popupEl.querySelectorAll('[data-chart-canvas-preset]')) : [],
+            colorUpEl: popupEl?.querySelector('[data-chart-canvas-color="up"]'),
+            colorDownEl: popupEl?.querySelector('[data-chart-canvas-color="down"]'),
+            colorUpValueEl: popupEl?.querySelector('[data-chart-canvas-color-value="up"]'),
+            colorDownValueEl: popupEl?.querySelector('[data-chart-canvas-color-value="down"]'),
+            resetEl: popupEl?.querySelector('[data-chart-canvas-reset]'),
+        };
+
+        for (const key of ['showTimer', 'showSpread', 'showAsk', 'showBid']) {
+            els.toggles[key] = popupEl?.querySelector(`[data-chart-canvas-setting="${key}"]`) || null;
+        }
+
+        this.canvasEls = els;
+
+        for (const [key, el] of Object.entries(els.toggles)) {
+            el?.addEventListener('change', () => this.applyCanvasSettings({ [key]: el.checked }));
+        }
+
+        els.presets.forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const preset = CANDLE_COLOR_PRESETS.find((item) => item.id === btn.dataset.chartCanvasPreset);
+
+                if (preset) {
+                    this.applyCanvasSettings({ upColor: preset.up, downColor: preset.down });
+                }
+            });
+        });
+
+        const bindColor = (el, key) => {
+            if (!el) {
+                return;
+            }
+
+            el.addEventListener('input', (event) => this.applyCanvasSettings({ [key]: event.target.value }, { persist: false }));
+            el.addEventListener('change', (event) => this.applyCanvasSettings({ [key]: event.target.value }));
+        };
+
+        bindColor(els.colorUpEl, 'upColor');
+        bindColor(els.colorDownEl, 'downColor');
+        els.resetEl?.addEventListener('click', () => this.applyCanvasSettings({ ...DEFAULT_CANVAS_SETTINGS }));
+        this.syncCanvasSettingsPanel();
+    }
+
+    openCanvasSettings(point = null) {
+        const store = window.Alpine?.store?.('popup');
+
+        if (!store) {
+            return;
+        }
+
+        this.canvasSettingsPoint = point;
+        this.syncCanvasSettingsPanel();
+        store.open(CANVAS_SETTINGS_POPUP);
+    }
+
+    applyCanvasSettings(patch, { persist = true } = {}) {
+        const next = { ...this.canvasSettings };
+
+        for (const key of ['showTimer', 'showSpread', 'showAsk', 'showBid']) {
+            if (Object.prototype.hasOwnProperty.call(patch, key)) {
+                next[key] = patch[key] !== false;
+            }
+        }
+
+        for (const key of ['upColor', 'downColor']) {
+            if (Object.prototype.hasOwnProperty.call(patch, key)) {
+                next[key] = isHexColor(patch[key]) ? patch[key].toLowerCase() : null;
+            }
+        }
+
+        this.canvasSettings = next;
+
+        if (persist) {
+            this.saveCanvasSettings();
+        }
+
+        const colorChanged = Object.prototype.hasOwnProperty.call(patch, 'upColor') || Object.prototype.hasOwnProperty.call(patch, 'downColor');
+        const quoteChanged = ['showTimer', 'showSpread', 'showAsk', 'showBid'].some((key) => Object.prototype.hasOwnProperty.call(patch, key));
+
+        if (colorChanged) {
+            this.applyCandleColors();
+        }
+
+        if (quoteChanged) {
+            this.applyQuoteVisibility();
+        }
+
+        this.syncCanvasSettingsPanel();
+    }
+
+    syncCanvasSettingsPanel() {
+        const els = this.canvasEls;
+
+        if (!els) {
+            return;
+        }
+
+        for (const [key, el] of Object.entries(els.toggles)) {
+            if (el) {
+                el.checked = this.canvasSettings[key] !== false;
+            }
+        }
+
+        const colors = this.candleColors();
+
+        if (els.colorUpEl && els.colorUpEl.value.toLowerCase() !== colors.up.toLowerCase()) {
+            els.colorUpEl.value = colors.up;
+        }
+
+        if (els.colorDownEl && els.colorDownEl.value.toLowerCase() !== colors.down.toLowerCase()) {
+            els.colorDownEl.value = colors.down;
+        }
+
+        if (els.colorUpValueEl) {
+            els.colorUpValueEl.textContent = colors.up.toUpperCase();
+        }
+
+        if (els.colorDownValueEl) {
+            els.colorDownValueEl.textContent = colors.down.toUpperCase();
+        }
+
+        els.presets.forEach((btn) => {
+            const preset = CANDLE_COLOR_PRESETS.find((item) => item.id === btn.dataset.chartCanvasPreset);
+            const active = !!preset
+                && preset.up.toLowerCase() === colors.up.toLowerCase()
+                && preset.down.toLowerCase() === colors.down.toLowerCase();
+
+            btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
+    }
+
+    // ---------------------------------------------------------------- drawing properties (Step 10)
+
+    initDrawingProperties() {
+        const popupEl = this.root.querySelector('[data-chart-props-popup]');
+        const paletteEl = popupEl?.querySelector('[data-chart-prop-palette]');
+
+        this.propEls = {
+            popupEl,
+            toolEl: popupEl?.querySelector('[data-chart-prop-tool]'),
+            emptyEl: popupEl?.querySelector('[data-chart-prop-empty]'),
+            sections: popupEl ? Array.from(popupEl.querySelectorAll('[data-chart-prop-section]')) : [],
+            paletteEl,
+            swatches: [],
+            colorValueEl: popupEl?.querySelector('[data-chart-prop-color-value]'),
+            colorCustomEl: popupEl?.querySelector('[data-chart-prop-color-custom]'),
+            widthBtns: popupEl ? Array.from(popupEl.querySelectorAll('[data-chart-prop-width]')) : [],
+            fillEl: popupEl?.querySelector('[data-chart-prop-fill]'),
+            lineTextEl: popupEl?.querySelector('[data-chart-prop-line-text]'),
+            lineTextAlignBtns: popupEl ? Array.from(popupEl.querySelectorAll('[data-chart-prop-text-align]')) : [],
+            rectExtendLeftEl: popupEl?.querySelector('[data-chart-prop-extend-left]'),
+            rectExtendRightEl: popupEl?.querySelector('[data-chart-prop-extend-right]'),
+            rectShowPriceLabelsEl: popupEl?.querySelector('[data-chart-prop-show-price-labels]'),
+            rangeAutoColorEl: popupEl?.querySelector('[data-chart-prop-range-auto-color]'),
+            rangeShowDiagonalEl: popupEl?.querySelector('[data-chart-prop-range-show-diagonal]'),
+            rangeShowLabelEl: popupEl?.querySelector('[data-chart-prop-range-show-label]'),
+            rangeLabelPositionBtns: popupEl ? Array.from(popupEl.querySelectorAll('[data-chart-prop-range-label-position]')) : [],
+            rangeLabelEl: popupEl?.querySelector('[data-chart-prop-range-label]'),
+            rangeShowPercentEl: popupEl?.querySelector('[data-chart-prop-range-show-percent]'),
+            rangeShowPointsEl: popupEl?.querySelector('[data-chart-prop-range-show-points]'),
+            rangeShowPriceDiffEl: popupEl?.querySelector('[data-chart-prop-range-show-price-diff]'),
+            rangeShowBarsEl: popupEl?.querySelector('[data-chart-prop-range-show-bars]'),
+            rangeShowDurationEl: popupEl?.querySelector('[data-chart-prop-range-show-duration]'),
+            textEl: popupEl?.querySelector('[data-chart-prop-text]'),
+            fontSizeEl: popupEl?.querySelector('[data-chart-prop-fontsize]'),
+            fontSizeValueEl: popupEl?.querySelector('[data-chart-prop-fontsize-value]'),
+            pointsEl: popupEl?.querySelector('[data-chart-prop-points]'),
+            pointInputs: [],
+            coordSignature: null,
+            qtyEl: popupEl?.querySelector('[data-chart-prop-qty]'),
+            pricePerQtyEl: popupEl?.querySelector('[data-chart-prop-price-per-qty]'),
+            leverageEl: popupEl?.querySelector('[data-chart-prop-leverage]'),
+            positionValueEl: popupEl?.querySelector('[data-chart-prop-position-value]'),
+            marginValueEl: popupEl?.querySelector('[data-chart-prop-margin-value]'),
+            rrListEl: popupEl?.querySelector('[data-chart-prop-rr-list]'),
+            rrInputEl: popupEl?.querySelector('[data-chart-prop-rr-input]'),
+            rrAddBtn: popupEl?.querySelector('[data-chart-prop-rr-add]'),
+            rrErrorEl: popupEl?.querySelector('[data-chart-prop-rr-error]'),
+            rrValueEl: popupEl?.querySelector('[data-chart-prop-rr-value]'),
+            slModeBtns: popupEl ? Array.from(popupEl.querySelectorAll('[data-chart-prop-sl-mode]')) : [],
+            tpModeBtns: popupEl ? Array.from(popupEl.querySelectorAll('[data-chart-prop-tp-mode]')) : [],
+            slValueEl: popupEl?.querySelector('[data-chart-prop-sl-value]'),
+            tpValueEl: popupEl?.querySelector('[data-chart-prop-tp-value]'),
+            slHintEl: popupEl?.querySelector('[data-chart-prop-sl-hint]'),
+            tpHintEl: popupEl?.querySelector('[data-chart-prop-tp-hint]'),
+            showLabelsEl: popupEl?.querySelector('[data-chart-prop-show-labels]'),
+            showAxisLabelsEl: popupEl?.querySelector('[data-chart-prop-show-axis-labels]'),
+            pinPriceEl: popupEl?.querySelector('[data-chart-prop-pin-price]'),
+            pinDateEl: popupEl?.querySelector('[data-chart-prop-pin-date]'),
+            pinTimeEl: popupEl?.querySelector('[data-chart-prop-pin-time]'),
+            pinPaletteEl: popupEl?.querySelector('[data-chart-prop-pin-palette]'),
+            pinSwatches: [],
+            pinColorValueEl: popupEl?.querySelector('[data-chart-prop-pin-color-value]'),
+            pinColorCustomEl: popupEl?.querySelector('[data-chart-prop-pin-color-custom]'),
+            pinPositionBtns: popupEl ? Array.from(popupEl.querySelectorAll('[data-chart-prop-pin-position]')) : [],
+            pinHLineEl: popupEl?.querySelector('[data-chart-prop-pin-hline]'),
+            pinVLineEl: popupEl?.querySelector('[data-chart-prop-pin-vline]'),
+            pinHColorEl: popupEl?.querySelector('[data-chart-prop-pin-hcolor]'),
+            pinVColorEl: popupEl?.querySelector('[data-chart-prop-pin-vcolor]'),
+            pinHColorValueEl: popupEl?.querySelector('[data-chart-prop-pin-hcolor-value]'),
+            pinVColorValueEl: popupEl?.querySelector('[data-chart-prop-pin-vcolor-value]'),
+            fibCountEl: popupEl?.querySelector('[data-chart-prop-fib-count]'),
+            fibLevelsEl: popupEl?.querySelector('[data-chart-prop-fib-levels]'),
+            fibInputEl: popupEl?.querySelector('[data-chart-prop-fib-input]'),
+            fibAddBtn: popupEl?.querySelector('[data-chart-prop-fib-add]'),
+            fibErrorEl: popupEl?.querySelector('[data-chart-prop-fib-error]'),
+            resetBtn: popupEl?.querySelector('[data-chart-prop-reset]'),
+        };
+
+        const els = this.propEls;
+
+        const buildSwatches = (container, dataKey, labelPrefix) => {
+            if (!container) {
+                return [];
+            }
+
+            container.textContent = '';
+
+            return COLOR_PALETTE.map((color) => {
+                const btn = document.createElement('button');
+
+                btn.type = 'button';
+                btn.className = 'chart-prop-swatch';
+                btn.dataset[dataKey] = color;
+                btn.style.setProperty('--swatch', color);
+                btn.title = color.toUpperCase();
+                btn.setAttribute('aria-label', `${labelPrefix} ${color}`);
+                btn.setAttribute('aria-pressed', 'false');
+                container.appendChild(btn);
+
+                return btn;
+            });
+        };
+
+        els.swatches = buildSwatches(paletteEl, 'chartPropColor', 'Color');
+        els.pinSwatches = buildSwatches(els.pinPaletteEl, 'chartPropPinColor', 'Info box color');
+
+        paletteEl?.addEventListener('click', (event) => {
+            const btn = event.target.closest('[data-chart-prop-color]');
+
+            if (btn) {
+                const color = btn.dataset.chartPropColor;
+                const patch = { color };
+
+                if (this.engine?.selected?.tool === 'price_range') {
+                    patch.autoColor = false;
+                }
+
+                this.engine?.applySelectedSettings(patch);
+            }
+        });
+
+        els.pinPaletteEl?.addEventListener('click', (event) => {
+            const btn = event.target.closest('[data-chart-prop-pin-color]');
+
+            if (btn) {
+                this.engine?.applySelectedSettings({ labelBg: btn.dataset.chartPropPinColor });
+            }
+        });
+
+        els.pinColorCustomEl?.addEventListener('input', (event) => {
+            this.updatePinColorReadout(event.target.value);
+            this.engine?.previewSelectedSettings({ labelBg: event.target.value });
+        });
+        els.pinColorCustomEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ labelBg: event.target.value });
+        });
+
+        els.pinPositionBtns.forEach((btn) => {
+            btn.addEventListener('click', () => {
+                this.engine?.applySelectedSettings({ labelPosition: btn.dataset.chartPropPinPosition });
+            });
+        });
+
+        els.pinHLineEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ showHLine: event.target.checked });
+        });
+        els.pinVLineEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ showVLine: event.target.checked });
+        });
+        els.pinHColorEl?.addEventListener('input', (event) => {
+            this.updatePinLineColorReadout('h', event.target.value);
+            this.engine?.previewSelectedSettings({ hLineColor: event.target.value });
+        });
+        els.pinHColorEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ hLineColor: event.target.value });
+        });
+        els.pinVColorEl?.addEventListener('input', (event) => {
+            this.updatePinLineColorReadout('v', event.target.value);
+            this.engine?.previewSelectedSettings({ vLineColor: event.target.value });
+        });
+        els.pinVColorEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ vLineColor: event.target.value });
+        });
+
+        els.colorCustomEl?.addEventListener('input', (event) => {
+            this.updateColorReadout(event.target.value);
+
+            const patch = { color: event.target.value };
+
+            if (this.engine?.selected?.tool === 'price_range') {
+                patch.autoColor = false;
+            }
+
+            this.engine?.previewSelectedSettings(patch);
+        });
+        els.colorCustomEl?.addEventListener('change', (event) => {
+            const patch = { color: event.target.value };
+
+            if (this.engine?.selected?.tool === 'price_range') {
+                patch.autoColor = false;
+            }
+
+            this.engine?.applySelectedSettings(patch);
+        });
+
+        els.widthBtns.forEach((btn) => {
+            btn.addEventListener('click', () => {
+                this.engine?.applySelectedSettings({ width: Number(btn.dataset.chartPropWidth) });
+            });
+        });
+
+        els.fillEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ fill: event.target.checked });
+        });
+
+        els.lineTextEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ text: String(event.target.value || '').trim() });
+        });
+        els.lineTextAlignBtns.forEach((btn) => {
+            btn.addEventListener('click', () => {
+                this.engine?.applySelectedSettings({ textAlign: btn.dataset.chartPropTextAlign });
+            });
+        });
+
+        els.rectExtendLeftEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ extendLeft: event.target.checked });
+        });
+        els.rectExtendRightEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ extendRight: event.target.checked });
+        });
+        els.rectShowPriceLabelsEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ showPriceLabels: event.target.checked });
+        });
+
+        els.rangeAutoColorEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ autoColor: event.target.checked });
+        });
+        els.rangeShowDiagonalEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ showDiagonal: event.target.checked });
+        });
+        els.rangeShowLabelEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ showLabel: event.target.checked });
+        });
+        els.rangeLabelPositionBtns.forEach((btn) => {
+            btn.addEventListener('click', () => {
+                this.engine?.applySelectedSettings({ labelPosition: btn.dataset.chartPropRangeLabelPosition });
+            });
+        });
+        els.rangeLabelEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ label: String(event.target.value || '').trim().slice(0, 80) });
+        });
+        els.rangeShowPercentEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ showPercent: event.target.checked });
+        });
+        els.rangeShowPointsEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ showPoints: event.target.checked });
+        });
+        els.rangeShowPriceDiffEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ showPriceDiff: event.target.checked });
+        });
+        els.rangeShowBarsEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ showBars: event.target.checked });
+        });
+        els.rangeShowDurationEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ showDuration: event.target.checked });
+        });
+
+        els.pinPriceEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ showPrice: event.target.checked });
+        });
+        els.pinDateEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ showDate: event.target.checked });
+        });
+        els.pinTimeEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ showTime: event.target.checked });
+        });
+
+        els.fibLevelsEl?.addEventListener('click', (event) => {
+            const chip = event.target.closest('[data-chart-prop-fib-remove]');
+
+            if (chip) {
+                this.removeFibLevel(Number(chip.dataset.chartPropFibRemove));
+            }
+        });
+        els.fibAddBtn?.addEventListener('click', () => this.addFibLevelFromInput());
+        els.fibInputEl?.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter') {
+                event.preventDefault();
+                this.addFibLevelFromInput();
+            }
+        });
+        els.fibInputEl?.addEventListener('input', () => this.setFibError(''));
+
+        els.showLabelsEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ showLabels: event.target.checked });
+        });
+        els.showAxisLabelsEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ showAxisLabels: event.target.checked });
+        });
+
+        els.textEl?.addEventListener('change', (event) => {
+            const value = event.target.value.trim();
+
+            if (!value) {
+                this.syncPropsPanel();
+
+                return;
+            }
+
+            this.engine?.applySelectedSettings({ text: value });
+        });
+
+        els.fontSizeEl?.addEventListener('input', (event) => {
+            const size = Number(event.target.value);
+
+            this.updateFontSizeReadout(size);
+            this.engine?.previewSelectedSettings({ fontSize: size });
+        });
+        els.fontSizeEl?.addEventListener('change', (event) => {
+            this.engine?.applySelectedSettings({ fontSize: Number(event.target.value) });
+        });
+
+        els.resetBtn?.addEventListener('click', () => {
+            this.setFibError('');
+            this.setRrError('');
+            this.engine?.resetSelectedSettings();
+        });
+
+        els.qtyEl?.addEventListener('change', (event) => this.commitPositionQty(event.target));
+        els.pricePerQtyEl?.addEventListener('change', (event) => this.commitPositionEntryPrice(event.target));
+        els.leverageEl?.addEventListener('change', (event) => this.commitPositionLeverage(event.target));
+
+        els.rrListEl?.addEventListener('click', (event) => {
+            const removeBtn = event.target.closest('[data-chart-prop-rr-remove]');
+
+            if (removeBtn) {
+                event.preventDefault();
+                event.stopPropagation();
+                this.removeRrShortcut(Number(removeBtn.dataset.chartPropRrRemove));
+
+                return;
+            }
+
+            const btn = event.target.closest('[data-chart-prop-rr]');
+
+            if (btn) {
+                this.applyPositionRR(Number(btn.dataset.chartPropRr));
+            }
+        });
+        els.rrAddBtn?.addEventListener('click', () => this.addRrShortcutFromInput());
+        els.rrInputEl?.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter') {
+                event.preventDefault();
+                this.addRrShortcutFromInput();
+            }
+        });
+        els.rrInputEl?.addEventListener('input', () => this.setRrError(''));
+
+        els.slModeBtns.forEach((btn) => {
+            btn.addEventListener('click', () => this.setPositionMode('slMode', btn.dataset.chartPropSlMode));
+        });
+
+        els.tpModeBtns.forEach((btn) => {
+            btn.addEventListener('click', () => this.setPositionMode('tpMode', btn.dataset.chartPropTpMode));
+        });
+
+        els.slValueEl?.addEventListener('change', (event) => this.commitPositionLevel('stop', event.target));
+        els.tpValueEl?.addEventListener('change', (event) => this.commitPositionLevel('target', event.target));
+
+        this.onPopupClosed = (event) => {
+            if (event.detail !== DRAW_PROPS_POPUP || !this.propsOpen) {
+                return;
+            }
+
+            this.propsOpen = false;
+            this.engine?.commitSelectedSettings();
+            this.applyQuickEdit();
+        };
+        window.addEventListener('popup-closed', this.onPopupClosed);
+    }
+
+
+    /**
+     * Floating drawing-actions pill for the selected drawing. Its anchor only signals that
+     * something is selected — the pill itself always sits at the bottom centre of the chart,
+     * so it shows up in the same spot for every tool instead of chasing the drawing around.
+     */
+    positionQuickEdit(rect) {
+        this.quickEditRect = rect;
+        this.applyQuickEdit();
+    }
+
+    applyQuickEdit() {
+        const bar = this.quickEditBar;
+
+        if (!bar) {
+            return;
+        }
+
+        const hidden = !this.quickEditRect || this.propsOpen;
+        const wrap = bar.parentElement;
+        const key = hidden ? '' : `${wrap.clientWidth}x${wrap.clientHeight}`;
+
+        if (key === this.quickEditKey) {
+            return;
+        }
+
+        this.quickEditKey = key;
+
+        if (hidden) {
+            bar.classList.add('hidden');
+            bar.classList.remove('flex');
+
+            return;
+        }
+
+        bar.classList.remove('hidden');
+        bar.classList.add('flex');
+        this.placeQuickEdit();
+    }
+
+    placeQuickEdit() {
+        const bar = this.quickEditBar;
+
+        if (!bar) {
+            return;
+        }
+
+        const wrapRect = bar.parentElement.getBoundingClientRect();
+        const width = bar.offsetWidth || 92;
+        const height = bar.offsetHeight || 32;
+        const axisHeight = this.chart?.timeScale?.().height?.() || 28;
+        let left = (wrapRect.width - width) / 2;
+        let top = wrapRect.height - height - axisHeight - 8;
+
+        // Narrow screens: the bottom-centre actions pill would sit on top of the view controls — lift it above them.
+        const controlsRect = this.viewControlsEl?.getBoundingClientRect();
+
+        if (controlsRect && controlsRect.width > 0) {
+            const cLeft = controlsRect.left - wrapRect.left;
+            const cRight = controlsRect.right - wrapRect.left;
+            const cTop = controlsRect.top - wrapRect.top;
+
+            if (left < cRight + 6 && left + width > cLeft - 6 && top + height > cTop - 6) {
+                top = cTop - height - 6;
+            }
+        }
+
+        bar.style.left = `${Math.round(Math.max(4, Math.min(left, Math.max(4, wrapRect.width - width - 4))))}px`;
+        bar.style.top = `${Math.round(Math.max(4, top))}px`;
+    }
+
+    openDrawingProperties() {
+        const drawing = this.engine?.selected;
+
+        if (!drawing || !this.propEls?.popupEl) {
+            return;
+        }
+
+        if (drawing.settings?.locked === true) {
+            this.showDrawToast('Drawing locked hai — pehle unlock karo.');
+
+            return;
+        }
+
+        const store = window.Alpine?.store?.('popup');
+
+        if (!store) {
+            return;
+        }
+
+        this.fibDrawingId = null;
+        this.setRrError('');
+        this.propsOpen = true;
+        this.syncPropsPanel();
+        store.open(DRAW_PROPS_POPUP);
+        this.applyQuickEdit();
+    }
+
+    closeDrawingProperties() {
+        const store = window.Alpine?.store?.('popup');
+
+        if (store?.isOpen?.(DRAW_PROPS_POPUP)) {
+            store.close(DRAW_PROPS_POPUP);
+        } else {
+            this.propsOpen = false;
+        }
+    }
+
+    syncPropsPanel() {
+        const els = this.propEls;
+        const drawing = this.engine?.selected;
+
+        if (!els?.popupEl || !drawing) {
+            return;
+        }
+
+        const caps = styleCapabilities(drawing.tool);
+        const def = toolDef(drawing.tool);
+        const hasStyle = Object.values(caps).some(Boolean);
+        const coordRows = coordinateRows(drawing.tool);
+
+        if (els.toolEl) {
+            els.toolEl.textContent = def?.label || drawing.tool;
+        }
+
+        els.sections.forEach((section) => {
+            const key = section.dataset.chartPropSection;
+
+            section.hidden = key === 'coordinates' ? coordRows.length === 0 : !caps[key];
+        });
+
+        if (coordRows.length > 0) {
+            this.syncCoordRows(drawing, coordRows);
+        }
+
+        if (caps.position) {
+            this.syncPositionSection(drawing);
+        }
+
+        if (caps.fib) {
+            this.syncFibSection(drawing);
+        }
+
+        if (caps.range) {
+            this.syncRangeSection(drawing);
+        }
+
+        if (els.emptyEl) {
+            els.emptyEl.hidden = hasStyle;
+        }
+
+        if (els.resetBtn) {
+            els.resetBtn.hidden = !hasStyle;
+        }
+
+        const color = drawingColor(drawing).toLowerCase();
+
+        els.swatches.forEach((btn) => {
+            btn.setAttribute('aria-pressed', btn.dataset.chartPropColor === color ? 'true' : 'false');
+        });
+        if (els.colorCustomEl && els.colorCustomEl.value.toLowerCase() !== color) {
+            els.colorCustomEl.value = color;
+        }
+        this.updateColorReadout(color);
+
+        const width = clamp(Number(drawing.settings?.width) || def?.width || 2, 1, 4);
+
+        els.widthBtns.forEach((btn) => {
+            btn.setAttribute('aria-pressed', Number(btn.dataset.chartPropWidth) === width ? 'true' : 'false');
+        });
+
+        if (els.fillEl) {
+            els.fillEl.checked = drawing.settings?.fill !== false;
+        }
+
+        if (els.lineTextEl && document.activeElement !== els.lineTextEl) {
+            els.lineTextEl.value = drawing.settings?.text || '';
+        }
+
+        const textAlign = ['left', 'center', 'right'].includes(drawing.settings?.textAlign) ? drawing.settings.textAlign : 'right';
+
+        els.lineTextAlignBtns.forEach((btn) => {
+            btn.setAttribute('aria-pressed', btn.dataset.chartPropTextAlign === textAlign ? 'true' : 'false');
+        });
+
+        if (els.rectExtendLeftEl) {
+            els.rectExtendLeftEl.checked = drawing.settings?.extendLeft === true;
+        }
+
+        if (els.rectExtendRightEl) {
+            els.rectExtendRightEl.checked = drawing.settings?.extendRight === true;
+        }
+
+        if (els.rectShowPriceLabelsEl) {
+            els.rectShowPriceLabelsEl.checked = drawing.settings?.showPriceLabels !== false;
+        }
+
+        if (els.showLabelsEl) {
+            els.showLabelsEl.checked = drawing.settings?.showLabels !== false;
+        }
+
+        if (els.showAxisLabelsEl) {
+            els.showAxisLabelsEl.checked = drawing.settings?.showAxisLabels !== false;
+        }
+
+        if (els.pinPriceEl) {
+            els.pinPriceEl.checked = drawing.settings?.showPrice !== false;
+        }
+
+        if (els.pinDateEl) {
+            els.pinDateEl.checked = drawing.settings?.showDate !== false;
+        }
+
+        if (els.pinTimeEl) {
+            els.pinTimeEl.checked = drawing.settings?.showTime !== false;
+        }
+
+        const pinBg = /^#[0-9a-fA-F]{6}$/.test(drawing.settings?.labelBg || '') ? drawing.settings.labelBg.toLowerCase() : '#0f172a';
+
+        els.pinSwatches.forEach((btn) => {
+            btn.setAttribute('aria-pressed', btn.dataset.chartPropPinColor.toLowerCase() === pinBg ? 'true' : 'false');
+        });
+
+        if (els.pinColorCustomEl && els.pinColorCustomEl.value.toLowerCase() !== pinBg) {
+            els.pinColorCustomEl.value = pinBg;
+        }
+
+        this.updatePinColorReadout(pinBg);
+
+        const pinPosition = ['top', 'right', 'bottom', 'left'].includes(drawing.settings?.labelPosition) ? drawing.settings.labelPosition : 'top';
+
+        els.pinPositionBtns.forEach((btn) => {
+            btn.setAttribute('aria-pressed', btn.dataset.chartPropPinPosition === pinPosition ? 'true' : 'false');
+        });
+
+        if (els.pinHLineEl) {
+            els.pinHLineEl.checked = drawing.settings?.showHLine === true;
+        }
+
+        if (els.pinVLineEl) {
+            els.pinVLineEl.checked = drawing.settings?.showVLine === true;
+        }
+
+        const hLineColor = /^#[0-9a-fA-F]{6}$/.test(drawing.settings?.hLineColor || '') ? drawing.settings.hLineColor.toLowerCase() : '#64748b';
+        const vLineColor = /^#[0-9a-fA-F]{6}$/.test(drawing.settings?.vLineColor || '') ? drawing.settings.vLineColor.toLowerCase() : '#64748b';
+
+        if (els.pinHColorEl && els.pinHColorEl.value.toLowerCase() !== hLineColor) {
+            els.pinHColorEl.value = hLineColor;
+        }
+
+        if (els.pinVColorEl && els.pinVColorEl.value.toLowerCase() !== vLineColor) {
+            els.pinVColorEl.value = vLineColor;
+        }
+
+        this.updatePinLineColorReadout('h', hLineColor);
+        this.updatePinLineColorReadout('v', vLineColor);
+
+        if (els.textEl && document.activeElement !== els.textEl) {
+            els.textEl.value = drawing.settings?.text || '';
+        }
+
+        const fontSize = clamp(Number(drawing.settings?.fontSize) || DEFAULT_FONT_SIZE, 10, 32);
+
+        if (els.fontSizeEl && document.activeElement !== els.fontSizeEl) {
+            els.fontSizeEl.value = String(fontSize);
+        }
+        this.updateFontSizeReadout(fontSize);
+    }
+
+    syncRangeSection(drawing) {
+        const els = this.propEls;
+
+        if (!els) {
+            return;
+        }
+
+        const settings = drawing.settings || {};
+
+        if (els.rangeAutoColorEl) {
+            els.rangeAutoColorEl.checked = settings.autoColor !== false;
+        }
+
+        if (els.rangeShowDiagonalEl) {
+            els.rangeShowDiagonalEl.checked = settings.showDiagonal !== false;
+        }
+
+        if (els.rangeShowLabelEl) {
+            els.rangeShowLabelEl.checked = settings.showLabel !== false;
+        }
+
+        const labelPosition = ['top', 'inside', 'bottom'].includes(settings.labelPosition) ? settings.labelPosition : 'top';
+
+        els.rangeLabelPositionBtns.forEach((btn) => {
+            btn.setAttribute('aria-pressed', btn.dataset.chartPropRangeLabelPosition === labelPosition ? 'true' : 'false');
+        });
+
+        if (els.rangeLabelEl && document.activeElement !== els.rangeLabelEl) {
+            els.rangeLabelEl.value = settings.label || '';
+        }
+
+        if (els.rangeShowPercentEl) {
+            els.rangeShowPercentEl.checked = settings.showPercent !== false;
+        }
+
+        if (els.rangeShowPointsEl) {
+            els.rangeShowPointsEl.checked = settings.showPoints !== false;
+        }
+
+        if (els.rangeShowPriceDiffEl) {
+            els.rangeShowPriceDiffEl.checked = settings.showPriceDiff !== false;
+        }
+
+        if (els.rangeShowBarsEl) {
+            els.rangeShowBarsEl.checked = settings.showBars !== false;
+        }
+
+        if (els.rangeShowDurationEl) {
+            els.rangeShowDurationEl.checked = settings.showDuration !== false;
+        }
+    }
+
+    formatFibLevel(level) {
+        const rounded = Math.round(Number(level) * 1e6) / 1e6;
+
+        return Number.isFinite(rounded) ? String(rounded) : '';
+    }
+
+    setFibError(message) {
+        const errorEl = this.propEls?.fibErrorEl;
+
+        if (errorEl) {
+            errorEl.textContent = message || '';
+        }
+    }
+
+    syncFibSection(drawing) {
+        const els = this.propEls;
+
+        if (!els?.fibLevelsEl) {
+            return;
+        }
+
+        this.setFibError('');
+
+        if (this.fibDrawingId !== drawing.id) {
+            this.fibDrawingId = drawing.id;
+
+            if (els.fibInputEl) {
+                els.fibInputEl.value = '';
+            }
+        }
+
+        const levels = fibLevelsFor(drawing.settings);
+        els.fibLevelsEl.textContent = '';
+
+        levels.forEach((level) => {
+            const label = this.formatFibLevel(level);
+            const chip = document.createElement('button');
+
+            chip.type = 'button';
+            chip.className = 'chart-prop-fib-chip';
+            chip.dataset.chartPropFibRemove = String(level);
+            chip.title = `Remove level ${label}`;
+            chip.setAttribute('aria-label', `Remove Fibonacci level ${label}`);
+
+            const text = document.createElement('span');
+            text.textContent = label;
+
+            const remove = document.createElement('span');
+            remove.className = 'chart-prop-fib-x';
+            remove.setAttribute('aria-hidden', 'true');
+            remove.textContent = '×';
+
+            chip.append(text, remove);
+            els.fibLevelsEl.appendChild(chip);
+        });
+
+        if (els.fibCountEl) {
+            els.fibCountEl.textContent = `${levels.length} ${levels.length === 1 ? 'level' : 'levels'}`;
+        }
+    }
+
+    addFibLevelFromInput() {
+        const drawing = this.engine?.selected;
+
+        if (!drawing || drawing.tool !== 'fib_retracement') {
+            return;
+        }
+
+        const input = this.propEls?.fibInputEl;
+        const raw = String(input?.value ?? '').trim().replace(',', '.');
+
+        if (raw === '') {
+            this.setFibError('Enter a level first.');
+
+            return;
+        }
+
+        const value = Number(raw);
+
+        if (!Number.isFinite(value)) {
+            this.setFibError('Enter a valid number.');
+
+            return;
+        }
+
+        if (value < -FIB_LEVEL_LIMIT || value > FIB_LEVEL_LIMIT) {
+            this.setFibError(`Level must be between -${FIB_LEVEL_LIMIT} and ${FIB_LEVEL_LIMIT}.`);
+
+            return;
+        }
+
+        const level = Math.round(value * 1e6) / 1e6;
+        const current = fibLevelsFor(drawing.settings);
+
+        if (current.some((existing) => Math.abs(existing - level) < 1e-6)) {
+            this.setFibError(`${this.formatFibLevel(level)} is already in the list.`);
+
+            return;
+        }
+
+        if (current.length >= FIB_MAX_LEVELS) {
+            this.setFibError(`You can add up to ${FIB_MAX_LEVELS} levels.`);
+
+            return;
+        }
+
+        this.setFibError('');
+        this.engine.applySelectedSettings({ fibLevels: [...current, level].sort((a, b) => a - b) });
+
+        if (input) {
+            input.value = '';
+            input.focus();
+        }
+    }
+
+    removeFibLevel(level) {
+        const drawing = this.engine?.selected;
+
+        if (!drawing || drawing.tool !== 'fib_retracement') {
+            return;
+        }
+
+        const current = fibLevelsFor(drawing.settings);
+
+        if (current.length <= FIB_MIN_LEVELS) {
+            this.setFibError('At least one Fibonacci level is required.');
+
+            return;
+        }
+
+        const next = current.filter((existing) => Math.abs(existing - level) >= 1e-6);
+
+        if (next.length === current.length) {
+            return;
+        }
+
+        this.setFibError('');
+        this.engine.applySelectedSettings({ fibLevels: next });
+    }
+
+    loadPositionRrShortcuts() {
+        try {
+            const raw = JSON.parse(window.localStorage.getItem(POSITION_RR_STORAGE_KEY) || 'null');
+
+            if (Array.isArray(raw)) {
+                const clean = [];
+
+                for (const item of raw) {
+                    const value = Number(item);
+
+                    if (!Number.isFinite(value) || value <= 0 || value > 1000) {
+                        continue;
+                    }
+
+                    const rounded = Math.round(value * 100) / 100;
+
+                    if (rounded > 0 && !clean.some((existing) => Math.abs(existing - rounded) < 1e-9)) {
+                        clean.push(rounded);
+                    }
+                }
+
+                if (clean.length > 0) {
+                    return clean.sort((a, b) => a - b).slice(0, MAX_POSITION_RR_SHORTCUTS);
+                }
+            }
+        } catch (error) {
+            // Storage unavailable or malformed — use default shortcuts.
+        }
+
+        return [...DEFAULT_POSITION_RR_SHORTCUTS];
+    }
+
+    persistPositionRrShortcuts() {
+        try {
+            window.localStorage.setItem(POSITION_RR_STORAGE_KEY, JSON.stringify(this.rrShortcuts));
+        } catch (error) {
+            // Storage unavailable — shortcuts remain session-only.
+        }
+    }
+
+    setRrError(message) {
+        if (this.propEls?.rrErrorEl) {
+            this.propEls.rrErrorEl.textContent = message || '';
+        }
+    }
+
+    renderPositionRrShortcuts(m = null) {
+        const list = this.propEls?.rrListEl;
+
+        if (!list) {
+            return;
+        }
+
+        list.textContent = '';
+
+        this.rrShortcuts.forEach((ratio) => {
+            const label = formatPositionRatio(ratio);
+            const active = !!m && m.risk > 0 && Math.abs(m.ratio - ratio) < 0.005;
+            const wrap = document.createElement('span');
+            const btn = document.createElement('button');
+            const remove = document.createElement('button');
+
+            wrap.className = 'chart-prop-rr-wrap';
+
+            btn.type = 'button';
+            btn.className = 'chart-prop-rr';
+            btn.dataset.chartPropRr = String(ratio);
+            btn.textContent = `1:${label}`;
+            btn.title = `Set target at 1:${label} risk`;
+            btn.setAttribute('aria-label', `Set target at 1:${label} risk`);
+            btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+
+            remove.type = 'button';
+            remove.className = 'chart-prop-rr-remove';
+            remove.dataset.chartPropRrRemove = String(ratio);
+            remove.textContent = '×';
+            remove.title = `Remove 1:${label} shortcut`;
+            remove.setAttribute('aria-label', `Remove risk reward shortcut 1:${label}`);
+
+            wrap.append(btn, remove);
+            list.appendChild(wrap);
+        });
+    }
+
+    addRrShortcutFromInput() {
+        const input = this.propEls?.rrInputEl;
+        const raw = String(input?.value ?? '').trim().replace(',', '.');
+
+        if (raw === '') {
+            this.setRrError('Enter an R:R ratio first.');
+
+            return;
+        }
+
+        const value = Number(raw);
+
+        if (!Number.isFinite(value) || value <= 0 || value > 1000) {
+            this.setRrError('R:R shortcut 0 se bada aur 1000 ya kam hona chahiye.');
+
+            return;
+        }
+
+        const ratio = Math.round(value * 100) / 100;
+
+        if (ratio <= 0) {
+            this.setRrError('Enter a valid R:R ratio.');
+
+            return;
+        }
+
+        if (this.rrShortcuts.some((existing) => Math.abs(existing - ratio) < 1e-9)) {
+            this.setRrError(`1:${formatPositionRatio(ratio)} already shortcut list me hai.`);
+
+            return;
+        }
+
+        if (this.rrShortcuts.length >= MAX_POSITION_RR_SHORTCUTS) {
+            this.setRrError(`Max ${MAX_POSITION_RR_SHORTCUTS} shortcuts allowed hain.`);
+
+            return;
+        }
+
+        this.rrShortcuts = [...this.rrShortcuts, ratio].sort((a, b) => a - b);
+        this.persistPositionRrShortcuts();
+        this.setRrError('');
+
+        if (input) {
+            input.value = '';
+            input.focus();
+        }
+
+        const drawing = this.engine?.selected;
+        const m = drawing && isPositionTool(drawing.tool) ? positionMetrics(drawing.tool, drawing.points, drawing.settings) : null;
+        this.renderPositionRrShortcuts(m);
+    }
+
+    removeRrShortcut(ratio) {
+        const next = this.rrShortcuts.filter((existing) => Math.abs(existing - Number(ratio)) >= 1e-9);
+
+        if (next.length === 0) {
+            this.setRrError('At least one R:R shortcut rakho — default 1:1, 1:2, 1:3, 1:4.');
+
+            return;
+        }
+
+        this.rrShortcuts = next;
+        this.persistPositionRrShortcuts();
+        this.setRrError('');
+
+        const drawing = this.engine?.selected;
+        const m = drawing && isPositionTool(drawing.tool) ? positionMetrics(drawing.tool, drawing.points, drawing.settings) : null;
+        this.renderPositionRrShortcuts(m);
+    }
+
+    formatPositionInputNumber(value) {
+        const n = Number(value);
+
+        if (!Number.isFinite(n) || n <= 0) {
+            return '';
+        }
+
+        return n.toFixed(8).replace(/\.?0+$/, '');
+    }
+
+    formatPositionPrice(value) {
+        const n = Number(value);
+
+        return Number.isFinite(n) && n > 0 ? n.toFixed(Math.max(0, Number(this.digits) || 0)) : '';
+    }
+
+    syncPositionSection(drawing) {
+        const els = this.propEls;
+        const m = positionMetrics(drawing.tool, drawing.points, drawing.settings);
+
+        if (!els || !m) {
+            return;
+        }
+
+        if (els.qtyEl && document.activeElement !== els.qtyEl) {
+            els.qtyEl.value = this.formatPositionInputNumber(m.qty);
+        }
+
+        if (els.pricePerQtyEl && document.activeElement !== els.pricePerQtyEl) {
+            els.pricePerQtyEl.value = this.formatPositionPrice(m.entryPrice);
+        }
+
+        if (els.leverageEl && document.activeElement !== els.leverageEl) {
+            els.leverageEl.value = String(Number(m.leverage.toFixed(2)));
+        }
+
+        if (els.positionValueEl) {
+            els.positionValueEl.textContent = formatMoney(m.positionValue);
+        }
+
+        if (els.marginValueEl) {
+            els.marginValueEl.textContent = formatMoney(m.margin);
+        }
+
+        this.renderPositionRrShortcuts(m);
+
+        if (els.rrValueEl) {
+            els.rrValueEl.textContent = m.risk > 0 ? `1 : ${m.ratio.toFixed(2)}` : '—';
+        }
+
+        els.slModeBtns.forEach((btn) => {
+            btn.setAttribute('aria-pressed', btn.dataset.chartPropSlMode === m.slMode ? 'true' : 'false');
+        });
+        els.tpModeBtns.forEach((btn) => {
+            btn.setAttribute('aria-pressed', btn.dataset.chartPropTpMode === m.tpMode ? 'true' : 'false');
+        });
+
+        if (els.slValueEl && document.activeElement !== els.slValueEl) {
+            els.slValueEl.value = this.formatPositionValue(valueFromDistance(m.risk, m.slMode, m.entryPrice, m.qty), m.slMode);
+        }
+
+        if (els.tpValueEl && document.activeElement !== els.tpValueEl) {
+            els.tpValueEl.value = this.formatPositionValue(valueFromDistance(m.reward, m.tpMode, m.entryPrice, m.qty), m.tpMode);
+        }
+
+        if (els.slHintEl) {
+            els.slHintEl.textContent = `SL @ ${m.stopPrice.toFixed(this.digits)} · ${m.riskPct.toFixed(2)}% · P&L ${formatMoney(-m.riskAmount)} · ROI -${formatPositionPct(m.riskRoiPct)}%`;
+        }
+
+        if (els.tpHintEl) {
+            els.tpHintEl.textContent = `TP @ ${m.targetPrice.toFixed(this.digits)} · ${m.rewardPct.toFixed(2)}% · P&L ${formatMoney(m.rewardAmount)} · ROI +${formatPositionPct(m.rewardRoiPct)}%`;
+        }
+    }
+
+    commitPositionQty(input) {
+        const drawing = this.engine?.selected;
+
+        if (!drawing || !isPositionTool(drawing.tool)) {
+            return;
+        }
+
+        const m = positionMetrics(drawing.tool, drawing.points, drawing.settings);
+
+        if (!m) {
+            return;
+        }
+
+        const raw = String(input.value ?? '').trim();
+        const value = Number(raw);
+
+        if (raw === '' || !Number.isFinite(value) || value <= 0 || value > 1e12) {
+            input.value = this.formatPositionInputNumber(m.qty);
+
+            return;
+        }
+
+        const qty = Math.round(value * 1e8) / 1e8;
+
+        if (!(qty > 0)) {
+            input.value = this.formatPositionInputNumber(m.qty);
+
+            return;
+        }
+
+        this.engine.applySelectedSettings({ qty });
+        input.value = this.formatPositionInputNumber(qty);
+    }
+
+    commitPositionEntryPrice(input) {
+        const drawing = this.engine?.selected;
+
+        if (!drawing || !isPositionTool(drawing.tool)) {
+            return;
+        }
+
+        const m = positionMetrics(drawing.tool, drawing.points, drawing.settings);
+
+        if (!m) {
+            return;
+        }
+
+        const raw = String(input.value ?? '').trim();
+        const value = Number(raw);
+
+        if (raw === '' || !Number.isFinite(value) || value <= 0 || value > 1e9) {
+            input.value = this.formatPositionPrice(m.entryPrice);
+
+            return;
+        }
+
+        if (!(Number(drawing.settings?.qty) > 0) && m.qty > 0) {
+            this.engine.applySelectedSettings({ qty: Math.round(m.qty * 1e8) / 1e8 });
+        }
+
+        if (!this.engine.applySelectedPoint(0, { price: value })) {
+            input.value = this.formatPositionPrice(m.entryPrice);
+
+            return;
+        }
+
+        input.value = this.formatPositionPrice(value);
+        this.syncPropsPanel();
+    }
+
+    commitPositionLeverage(input) {
+        const drawing = this.engine?.selected;
+
+        if (!drawing || !isPositionTool(drawing.tool)) {
+            return;
+        }
+
+        const m = positionMetrics(drawing.tool, drawing.points, drawing.settings);
+
+        if (!m) {
+            return;
+        }
+
+        const raw = String(input.value ?? '').trim();
+        const value = Number(raw);
+
+        if (raw === '' || !Number.isFinite(value) || value < 1 || value > 1000) {
+            input.value = String(Number(m.leverage.toFixed(2)));
+
+            return;
+        }
+
+        const leverage = Math.round(value * 100) / 100;
+        this.engine.applySelectedSettings({ leverage });
+        input.value = String(Number(leverage.toFixed(2)));
+    }
+
+    formatPositionValue(value, mode) {
+        const n = Number(value);
+
+        if (!Number.isFinite(n)) {
+            return '';
+        }
+
+        return mode === 'points' ? n.toFixed(this.digits) : n.toFixed(2);
+    }
+
+    setPositionMode(key, mode) {
+        const drawing = this.engine?.selected;
+
+        if (!drawing || !isPositionTool(drawing.tool)) {
+            return;
+        }
+
+        this.engine.applySelectedSettings({ [key]: mode });
+    }
+
+    commitPositionLevel(which, input) {
+        const drawing = this.engine?.selected;
+
+        if (!drawing || !isPositionTool(drawing.tool)) {
+            return;
+        }
+
+        const m = positionMetrics(drawing.tool, drawing.points, drawing.settings);
+
+        if (!m) {
+            return;
+        }
+
+        const mode = which === 'stop' ? m.slMode : m.tpMode;
+        const distance = distanceFromValue(input.value, mode, m.entryPrice, m.qty);
+        const display = (metrics) =>
+            this.formatPositionValue(
+                valueFromDistance(which === 'stop' ? metrics.risk : metrics.reward, mode, metrics.entryPrice, metrics.qty),
+                mode
+            );
+
+        if (distance === null) {
+            input.value = display(m);
+
+            return;
+        }
+
+        const price = which === 'stop' ? stopPriceFor(drawing.tool, m.entryPrice, distance) : targetPriceFor(drawing.tool, m.entryPrice, distance);
+        const index = which === 'stop' ? 2 : 1;
+        const applied = price > 0 && this.engine.applySelectedPoint(index, { price });
+        const next = positionMetrics(drawing.tool, drawing.points, drawing.settings) || m;
+
+        input.value = applied ? display(next) : display(m);
+
+        if (!applied) {
+            this.syncPropsPanel();
+        }
+    }
+
+    applyPositionRR(ratio) {
+        const drawing = this.engine?.selected;
+        const ratioValue = Number(ratio);
+
+        if (!drawing || !isPositionTool(drawing.tool) || !Number.isFinite(ratioValue) || ratioValue <= 0 || ratioValue > 1000) {
+            return;
+        }
+
+        const m = positionMetrics(drawing.tool, drawing.points, drawing.settings);
+
+        if (!m) {
+            return;
+        }
+
+        let risk = m.risk;
+
+        if (!(risk > 0)) {
+            risk = m.entryPrice * 0.01;
+
+            if (!this.engine.applySelectedPoint(2, { price: stopPriceFor(drawing.tool, m.entryPrice, risk) })) {
+                this.syncPropsPanel();
+
+                return;
+            }
+        }
+
+        const price = targetPriceFor(drawing.tool, m.entryPrice, risk * ratioValue);
+
+        if (!(price > 0) || !this.engine.applySelectedPoint(1, { price })) {
+            this.syncPropsPanel();
+
+            return;
+        }
+
+        this.syncPropsPanel();
+    }
+
+    syncCoordRows(drawing, rows) {
+        const els = this.propEls;
+
+        if (!els?.pointsEl) {
+            return;
+        }
+
+        const signature = rows.map((row) => `${row.label}:${row.price ? 1 : 0}${row.time ? 1 : 0}`).join('|');
+
+        if (els.coordSignature !== signature) {
+            this.buildCoordRows(rows);
+            els.coordSignature = signature;
+        }
+
+        els.pointInputs.forEach(({ priceInput, timeInput }, index) => {
+            const point = drawing.points[index];
+
+            if (!point) {
+                return;
+            }
+
+            if (priceInput && document.activeElement !== priceInput) {
+                priceInput.value = this.formatCoordPrice(point.price);
+            }
+
+            if (timeInput && document.activeElement !== timeInput) {
+                timeInput.value = this.formatCoordTime(point.time);
+            }
+        });
+    }
+
+    buildCoordRows(rows) {
+        const els = this.propEls;
+
+        if (!els?.pointsEl) {
+            return;
+        }
+
+        els.pointsEl.textContent = '';
+        els.pointInputs = [];
+
+        rows.forEach((row, index) => {
+            const block = document.createElement('div');
+
+            block.className = 'chart-prop-point';
+
+            if (row.label) {
+                const title = document.createElement('span');
+
+                title.className = 'chart-prop-point-label';
+                title.textContent = row.label;
+                block.appendChild(title);
+            }
+
+            const grid = document.createElement('div');
+
+            grid.className = 'chart-prop-point-grid';
+
+            let priceInput = null;
+            let timeInput = null;
+
+            if (row.price) {
+                const field = document.createElement('label');
+                const cap = document.createElement('span');
+
+                field.className = 'chart-prop-field';
+                cap.className = 'chart-prop-field-label';
+                cap.textContent = 'Price';
+
+                priceInput = document.createElement('input');
+                priceInput.type = 'number';
+                priceInput.step = 'any';
+                priceInput.inputMode = 'decimal';
+                priceInput.autocomplete = 'off';
+                priceInput.className = 'chart-prop-input chart-prop-input--compact';
+                priceInput.setAttribute('aria-label', `${row.label || 'Point'} price`);
+                priceInput.addEventListener('change', () => this.commitCoordPrice(index, priceInput));
+
+                field.append(cap, priceInput);
+                grid.appendChild(field);
+            }
+
+            if (row.time) {
+                const field = document.createElement('label');
+                const cap = document.createElement('span');
+
+                field.className = 'chart-prop-field';
+                cap.className = 'chart-prop-field-label';
+                cap.textContent = 'Time (UTC)';
+
+                timeInput = document.createElement('input');
+                timeInput.type = 'datetime-local';
+                timeInput.step = '60';
+                timeInput.className = 'chart-prop-input chart-prop-input--compact';
+                timeInput.setAttribute('aria-label', `${row.label || 'Point'} time (UTC)`);
+                timeInput.addEventListener('change', () => this.commitCoordTime(index, timeInput));
+
+                field.append(cap, timeInput);
+                grid.appendChild(field);
+            }
+
+            block.appendChild(grid);
+            els.pointsEl.appendChild(block);
+            els.pointInputs.push({ priceInput, timeInput });
+        });
+    }
+
+    formatCoordPrice(price) {
+        const value = Number(price);
+
+        return Number.isFinite(value) ? String(Math.round(value * 1e8) / 1e8) : '';
+    }
+
+    formatCoordTime(time) {
+        const value = Number(time);
+
+        return Number.isFinite(value) ? new Date(value * 1000).toISOString().slice(0, 16) : '';
+    }
+
+    commitCoordPrice(index, input) {
+        const drawing = this.engine?.selected;
+        const point = drawing?.points?.[index];
+
+        if (!drawing || !point) {
+            return;
+        }
+
+        const value = Number(input.value);
+
+        if (input.value === '' || !Number.isFinite(value) || !this.engine.applySelectedPoint(index, { price: value })) {
+            input.value = this.formatCoordPrice(point.price);
+        }
+    }
+
+    commitCoordTime(index, input) {
+        const drawing = this.engine?.selected;
+        const point = drawing?.points?.[index];
+
+        if (!drawing || !point) {
+            return;
+        }
+
+        const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(input.value || '');
+        const seconds = match ? Math.round(Date.UTC(+match[1], +match[2] - 1, +match[3], +match[4], +match[5]) / 1000) : NaN;
+
+        if (!match || !this.engine.applySelectedPoint(index, { time: seconds })) {
+            input.value = this.formatCoordTime(point.time);
+        }
+    }
+
+    updateColorReadout(color) {
+        if (this.propEls?.colorValueEl) {
+            this.propEls.colorValueEl.textContent = String(color || '').toUpperCase();
+        }
+    }
+
+    updatePinColorReadout(color) {
+        if (this.propEls?.pinColorValueEl) {
+            this.propEls.pinColorValueEl.textContent = String(color || '').toUpperCase();
+        }
+    }
+
+    updatePinLineColorReadout(which, color) {
+        const el = which === 'h' ? this.propEls?.pinHColorValueEl : this.propEls?.pinVColorValueEl;
+
+        if (el) {
+            el.textContent = String(color || '').toUpperCase();
+        }
+    }
+
+    updateFontSizeReadout(size) {
+        if (this.propEls?.fontSizeValueEl) {
+            this.propEls.fontSizeValueEl.textContent = `${size}px`;
+        }
+    }
+
+    // ---------------------------------------------------------------- toolbar strip (arrows on overflow) + OHLC legend toggle
+
+    initToolbar() {
+        this.applyLegendVisibility();
+        window.requestAnimationFrame(() => this.updateToolbarScroll());
+    }
+
+    toolbarItems() {
+        if (!this.toolbarScrollEl) {
+            return [];
+        }
+
+        return Array.from(this.toolbarScrollEl.querySelectorAll('[data-chart-toolbar-item]'))
+            .filter((item) => item.offsetParent !== null && item.offsetWidth > 0)
+            .sort((a, b) => a.offsetLeft - b.offsetLeft);
+    }
+
+    /**
+     * Shows the prev/next arrows only while the toolbar strip overflows (narrow / responsive widths)
+     * and disables them at either end. Fit is measured against the full toolbar width (as if the
+     * arrows were hidden), so the arrows don't stick around after the window is widened.
+     */
+    updateToolbarScroll() {
+        const el = this.toolbarScrollEl;
+        const bar = this.toolbarEl || el?.parentElement;
+        const indicators = this.toolbarIndicatorsEl;
+
+        if (!el || !bar || !this.toolbarPrevBtn || !this.toolbarNextBtn) {
+            return;
+        }
+
+        const wrapped = !!indicators
+            && (indicators.getBoundingClientRect().top - el.getBoundingClientRect().top > 4);
+        bar.classList.toggle('is-wrapped', wrapped);
+
+        const cs = getComputedStyle(bar);
+        const gap = parseFloat(cs.columnGap) || parseFloat(cs.gap) || 0;
+        const inner = Math.max(0, bar.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0));
+        const indicatorsWidth = wrapped || !indicators ? 0 : indicators.offsetWidth + gap;
+        const available = Math.max(0, inner - indicatorsWidth);
+        const items = this.toolbarItems();
+        const contentWidth = items.reduce((max, item) => Math.max(max, item.offsetLeft + item.offsetWidth), 0);
+        const overflowing = contentWidth > available + 1;
+
+        [this.toolbarPrevBtn, this.toolbarNextBtn].forEach((btn) => {
+            btn.classList.toggle('hidden', !overflowing);
+            btn.classList.toggle('inline-flex', overflowing);
+        });
+
+        if (!overflowing) {
+            if (el.scrollLeft !== 0) {
+                el.scrollLeft = 0;
+            }
+
+            return;
+        }
+
+        const max = Math.max(0, el.scrollWidth - el.clientWidth);
+
+        this.toolbarPrevBtn.disabled = el.scrollLeft <= 1;
+        this.toolbarNextBtn.disabled = el.scrollLeft >= max - 1;
+    }
+
+    /**
+     * Moves the strip one control at a time (next = first control not fully visible on the right,
+     * prev = first control cut off on the left).
+     */
+    stepToolbar(direction) {
+        const el = this.toolbarScrollEl;
+
+        if (!el) {
+            return;
+        }
+
+        const items = this.toolbarItems();
+        const max = Math.max(0, el.scrollWidth - el.clientWidth);
+
+        if (items.length === 0 || max <= 1) {
+            return;
+        }
+
+        const left = el.scrollLeft;
+        let target;
+
+        if (direction > 0) {
+            const edge = left + el.clientWidth - 2;
+            const next = items.find((item) => item.offsetLeft + item.offsetWidth > edge);
+
+            target = next ? next.offsetLeft + next.offsetWidth - el.clientWidth + 12 : max;
+        } else {
+            const edge = left + 2;
+            const prev = [...items].reverse().find((item) => item.offsetLeft < edge);
+
+            target = prev ? prev.offsetLeft - 10 : 0;
+        }
+
+        el.scrollTo({ left: Math.round(Math.min(max, Math.max(0, target))), behavior: 'smooth' });
+    }
+
+    toggleLegend() {
+        this.setLegendVisible(!this.legendVisible);
+    }
+
+    setLegendVisible(visible) {
+        this.legendVisible = visible;
+
+        try {
+            window.localStorage.setItem(LEGEND_STORAGE_KEY, visible ? '1' : '0');
+        } catch (error) {
+            // Storage unavailable — preference simply lasts for this session.
+        }
+
+        this.applyLegendVisibility();
+    }
+
+    applyLegendVisibility() {
+        if (this.legendEl) {
+            this.legendEl.classList.toggle('hidden', !this.legendVisible);
+            this.legendEl.classList.toggle('flex', this.legendVisible);
+        }
+
+        if (this.legendToggleBtn) {
+            const label = this.legendVisible ? 'Hide OHLC legend' : 'Show OHLC legend';
+
+            this.legendToggleBtn.classList.toggle('is-active', this.legendVisible);
+            this.legendToggleBtn.setAttribute('aria-pressed', this.legendVisible ? 'true' : 'false');
+            this.legendToggleBtn.setAttribute('aria-label', label);
+            this.legendToggleBtn.title = label;
+        }
+    }
+
+    // ---------------------------------------------------------------- volume toggle
+
+    toggleVolume() {
+        this.setVolumeVisible(!this.volumeVisible);
+
+        try {
+            window.localStorage.setItem(VOLUME_STORAGE_KEY, this.volumeVisible ? '1' : '0');
+        } catch (error) {
+            // Storage unavailable — toggle still works for this session.
+        }
+    }
+
+    setVolumeVisible(visible) {
+        this.volumeVisible = visible;
+        this.volumeSeries.applyOptions({ visible });
+        this.chart.priceScale('right').applyOptions({ scaleMargins: { top: 0.08, bottom: visible ? 0.26 : 0.08 } });
+
+        if (this.volumeToggleBtn) {
+            const label = visible ? 'Hide volume' : 'Show volume';
+
+            this.volumeToggleBtn.classList.toggle('is-active', visible);
+            this.volumeToggleBtn.setAttribute('aria-pressed', visible ? 'true' : 'false');
+            this.volumeToggleBtn.setAttribute('aria-label', label);
+            this.volumeToggleBtn.title = label;
+        }
+
+        if (this.hoverCandle) {
+            this.renderLegend(this.hoverCandle);
+        } else {
+            this.renderLastLegend();
+        }
+    }
+
+    // ---------------------------------------------------------------- fullscreen
+
+    toggleFullscreen() {
+        if (document.fullscreenElement === this.root) {
+            document.exitFullscreen?.();
+            return;
+        }
+
+        if (this.expanded) {
+            this.setExpanded(false);
+            return;
+        }
+
+        if (typeof this.root.requestFullscreen === 'function') {
+            this.root.requestFullscreen().catch(() => this.setExpanded(true));
+        } else {
+            this.setExpanded(true);
+        }
+    }
+
+    setExpanded(on) {
+        this.expanded = on;
+        this.root.classList.toggle('is-expanded', on);
+        document.documentElement.classList.toggle('chart-fullscreen-lock', on);
+        this.updateFullscreenIcon(on);
+    }
+
+    updateFullscreenIcon(active) {
+        this.fsExpandIcon?.classList.toggle('hidden', active);
+        this.fsExpandIcon?.classList.toggle('flex', !active);
+        this.fsCollapseIcon?.classList.toggle('hidden', !active);
+        this.fsCollapseIcon?.classList.toggle('flex', active);
+    }
+
+    destroy() {
+        this.destroyed = true;
+
+        if (this.axisLabelFrame !== null) {
+            window.cancelAnimationFrame(this.axisLabelFrame);
+            this.axisLabelFrame = null;
+        }
+
+        this.cancelViewAnimation();
+
+        this.drawingAxisLines = [];
+        this.stopLiveTimers();
+        this.abortController?.abort();
+        clearTimeout(this.drawToastTimer);
+        clearTimeout(this.viewportSaveTimer);
+        this.viewportSaveTimer = null;
+        clearTimeout(this.restoreAlignTimer);
+        this.restoreAlignTimer = null;
+        clearInterval(this.modeWatchTimer);
+        this.modeWatchTimer = null;
+
+        if (this.onPersistViewport) {
+            window.removeEventListener('beforeunload', this.onPersistViewport);
+            window.removeEventListener('pagehide', this.onPersistViewport);
+            this.onPersistViewport = null;
+        }
+
+        if (this.onVisibilityForViewport) {
+            document.removeEventListener('visibilitychange', this.onVisibilityForViewport);
+            this.onVisibilityForViewport = null;
+        }
+
+        if (this.onViewportInteractionEnd) {
+            this.canvasEl?.removeEventListener('pointerup', this.onViewportInteractionEnd);
+            this.canvasEl?.removeEventListener('touchend', this.onViewportInteractionEnd);
+            this.canvasEl?.removeEventListener('wheel', this.onViewportInteractionEnd);
+            this.onViewportInteractionEnd = null;
+        }
+
+        this.dockResizeObserver?.disconnect();
+        this.dockResizeObserver = null;
+        this.canvasResizeObserver?.disconnect();
+        this.canvasResizeObserver = null;
+        if (this.onPopupClosed) {
+            window.removeEventListener('popup-closed', this.onPopupClosed);
+            this.onPopupClosed = null;
+        }
+
+        if (this.onLevelsPopupClosed) {
+            window.removeEventListener('popup-closed', this.onLevelsPopupClosed);
+            this.onLevelsPopupClosed = null;
+        }
+
+        if (this.onFvgPopupClosed) {
+            window.removeEventListener('popup-closed', this.onFvgPopupClosed);
+            this.onFvgPopupClosed = null;
+        }
+
+        if (this.onBlocksPopupClosed) {
+            window.removeEventListener('popup-closed', this.onBlocksPopupClosed);
+            this.onBlocksPopupClosed = null;
+        }
+
+        if (this.onDrawingsPopupClosed) {
+            window.removeEventListener('popup-closed', this.onDrawingsPopupClosed);
+            this.onDrawingsPopupClosed = null;
+        }
+
+        if (this.onReplayPopupClosed) {
+            window.removeEventListener('popup-closed', this.onReplayPopupClosed);
+            this.onReplayPopupClosed = null;
+        }
+
+        this.stopReplayTimers();
+        this.replayState.abort?.abort?.();
+        this.replayState.abort = null;
+        this.replayWidgetResizeObserver?.disconnect();
+        this.replayWidgetResizeObserver = null;
+
+        if (this.onReplayWidgetDragMove) {
+            window.removeEventListener('pointermove', this.onReplayWidgetDragMove, true);
+            this.onReplayWidgetDragMove = null;
+        }
+
+        if (this.onReplayWidgetDragEnd) {
+            window.removeEventListener('pointerup', this.onReplayWidgetDragEnd, true);
+            window.removeEventListener('pointercancel', this.onReplayWidgetDragEnd, true);
+            this.onReplayWidgetDragEnd = null;
+        }
+
+        if (this.onReplayWidgetResizeMove) {
+            window.removeEventListener('pointermove', this.onReplayWidgetResizeMove, true);
+            this.onReplayWidgetResizeMove = null;
+        }
+
+        if (this.onReplayWidgetResizeEnd) {
+            window.removeEventListener('pointerup', this.onReplayWidgetResizeEnd, true);
+            window.removeEventListener('pointercancel', this.onReplayWidgetResizeEnd, true);
+            this.onReplayWidgetResizeEnd = null;
+        }
+
+        this.replayWidgetDrag = null;
+        this.replayWidgetResize = null;
+
+        if (window.Alpine?.store?.('popup')?.isOpen?.(REPLAY_POPUP)) {
+            window.Alpine.store('popup').close(REPLAY_POPUP);
+        }
+
+        clearTimeout(this.drawingsFocusTimer);
+        this.drawingsFocusTimer = null;
+
+        if (this.onDrawingsListClick && this.drawingsListEl) {
+            this.drawingsListEl.removeEventListener('click', this.onDrawingsListClick);
+            this.onDrawingsListClick = null;
+        }
+
+        if (window.Alpine?.store?.('popup')?.isOpen?.(DRAWINGS_POPUP)) {
+            window.Alpine.store('popup').close(DRAWINGS_POPUP);
+        }
+
+        if (this.onToolbarResize) {
+            window.removeEventListener('resize', this.onToolbarResize);
+            this.onToolbarResize = null;
+        }
+
+        if (this.propsOpen) {
+            this.propsOpen = false;
+            window.Alpine?.store?.('popup')?.close?.(DRAW_PROPS_POPUP);
+        }
+
+        this.magicPrompt?.destroy();
+        this.magicPrompt = null;
+        this.instrumentPicker?.destroy();
+        this.instrumentPicker = null;
+        this.timeframePicker?.destroy();
+        this.timeframePicker = null;
+        this.engine?.destroy();
+        this.engine = null;
+        this.themeObserver?.disconnect();
+        window.removeEventListener('keydown', this.onKeydown);
+        document.removeEventListener('fullscreenchange', this.onFullscreenChange);
+
+        if (this.onFavoritesDragMove) {
+            window.removeEventListener('pointermove', this.onFavoritesDragMove, true);
+            this.onFavoritesDragMove = null;
+        }
+
+        if (this.onFavoritesDragEnd) {
+            window.removeEventListener('pointerup', this.onFavoritesDragEnd, true);
+            window.removeEventListener('pointercancel', this.onFavoritesDragEnd, true);
+            this.onFavoritesDragEnd = null;
+        }
+
+        this.favoritesDrag = null;
+
+        if (this.expanded) {
+            document.documentElement.classList.remove('chart-fullscreen-lock');
+        }
+
+        if (document.fullscreenElement === this.root) {
+            document.exitFullscreen?.().catch(() => {});
+        }
+
+        this.chart?.remove();
+        this.quoteLayer = null;
+    }
+}
