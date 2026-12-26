@@ -12,6 +12,7 @@ class ChartPage extends CorePanelComponent
     {
         $user = auth()->user();
         $config = app(ChartDataService::class)->chartConfig($user);
+        $config['appName'] = (string) config('app.name', 'Mijan');
         $config['dataUrl'] = route('chart.data.candles');
         $config['liveUrl'] = route('chart.data.live');
         $config['replayUrl'] = route('chart.data.replay');

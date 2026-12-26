@@ -645,4 +645,23 @@ class ChartPageTest extends TestCase
             ->get('/admin/chart')
             ->assertRedirect(route('trader.dashboard'));
     }
+
+    public function test_browser_tab_title_tracks_the_active_instrument_and_timeframe(): void
+    {
+        $workspace = file_get_contents(resource_path('js/chart/workspace.js'));
+        $page = file_get_contents(app_path('Livewire/Common/Chart/ChartPage.php'));
+
+        $this->assertStringContainsString('syncDocumentTitle()', $workspace);
+        $this->assertStringContainsString("document.title = `\${parts.join(' · ')} | \${appName}`;", $workspace);
+        $this->assertStringContainsString('this.instrumentPicker?.labelEl?.textContent', $workspace);
+        $this->assertStringContainsString('this.timeframePicker?.labelEl?.textContent', $workspace);
+        $this->assertStringContainsString("\$config['appName'] = (string) config('app.name', 'Mijan');", $page);
+
+        $admin = User::factory()->create(['role' => 'admin']);
+
+        $this->actingAs($admin)
+            ->get('/admin/chart')
+            ->assertOk()
+            ->assertSee('&quot;appName&quot;:&quot;'.config('app.name').'&quot;', false);
+    }
 }

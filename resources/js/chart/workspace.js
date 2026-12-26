@@ -1989,7 +1989,22 @@ export class ChartWorkspace {
         });
         this.chart?.applyOptions({ timeScale: { secondsVisible: this.isSecondsTimeframe() || this.isMicroCandleType() } });
         this.magicPrompt?.syncContext();
+        this.syncDocumentTitle();
         window.requestAnimationFrame(() => this.updateToolbarScroll());
+    }
+
+    syncDocumentTitle() {
+        const instrument = (this.instrumentPicker?.labelEl?.textContent || '').trim();
+        const timeframe = (this.timeframePicker?.labelEl?.textContent || '').trim();
+        const parts = [instrument, timeframe].filter(Boolean);
+
+        if (!parts.length) {
+            return;
+        }
+
+        const appName = String(this.config?.appName || 'Mijan').trim();
+
+        document.title = `${parts.join(' · ')} | ${appName}`;
     }
 
     isSecondsTimeframe(token = this.timeframe) {
